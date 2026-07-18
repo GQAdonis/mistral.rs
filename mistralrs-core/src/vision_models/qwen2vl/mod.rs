@@ -8,13 +8,12 @@ use std::{
 };
 
 use candle_core::{Context, DType, Device, IndexOp, Result, Tensor, D};
-use mistralrs_quant::{QuantMethod, ShardedVarBuilder};
+use mistralrs_quant::ShardedVarBuilder;
 use text::Qwen2VLTextModel;
 use vision::Qwen2VLVisionModel;
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
-    device_map::DeviceMapper,
     layers::CausalMasker,
     layers_masker::{masked_fill, PastKvLenCache},
     paged_attention::{
@@ -485,16 +484,12 @@ impl Qwen2VLModel {
         let position_ids = if !matches!(attention_mask, AttentionMask::None) {
             position_ids
         } else {
-            let mut position_ids = Tensor::new(
-                seqlen_offsets.iter().map(|x| *x as i64).collect::<Vec<_>>(),
-                input_ids.device(),
+            crate::vision_models::mrope_position_ids_for_input(
+                &position_ids,
+                &mrope_position_deltas,
+                input_ids,
+                seqlen_offsets,
             )?
-            .reshape((1, (), 1))?
-            .repeat((3, 1, 1))?;
-
-            position_ids = position_ids.broadcast_add(&mrope_position_deltas.unsqueeze(0)?)?;
-
-            position_ids
         };
 
         let out = self
@@ -523,6 +518,8 @@ pub(crate) struct Qwen2VLVisionSpecificArgs {
 }
 
 impl crate::speculative::SpeculativeTargetMixin for Qwen2VLModel {}
+
+impl crate::block_diffusion::BlockDiffusionMixin for Qwen2VLModel {}
 
 impl MultimodalModel for Qwen2VLModel {
     fn forward(
@@ -582,9 +579,6 @@ impl MultimodalModel for Qwen2VLModel {
     fn cache(&self) -> &EitherCache {
         &self.text.cache
     }
-    fn cache_mut(&mut self) -> &mut EitherCache {
-        &mut self.text.cache
-    }
     fn device(&self) -> &Device {
         &self.text.device
     }
@@ -627,14 +621,6 @@ impl MultimodalModel for Qwen2VLModel {
 }
 
 impl IsqModel for Qwen2VLModel {
-    fn get_layers(
-        &mut self,
-    ) -> (
-        Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
-        &dyn DeviceMapper,
-    ) {
-        self.text.get_layers()
-    }
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         self.text.residual_tensors()
     }

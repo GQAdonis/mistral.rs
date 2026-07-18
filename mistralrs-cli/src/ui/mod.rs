@@ -161,6 +161,7 @@ pub async fn build_ui_router(
     enable_search: bool,
     search_embedding_model: Option<SearchEmbeddingModel>,
     enable_code_execution: bool,
+    enable_shell: bool,
     tool_dispatch_url: Option<String>,
 ) -> Result<Router> {
     let models = build_model_list(&mistralrs);
@@ -173,6 +174,7 @@ pub async fn build_ui_router(
     fs::create_dir_all(&speech_dir).await?;
     let uploads_dir = base_cache.join("uploads");
     fs::create_dir_all(&uploads_dir).await?;
+    mistralrs_server_core::configure_ui_upload_dir(&uploads_dir).await?;
 
     let mut next_id = 1u32;
     if let Ok(mut dir) = fs::read_dir(&chats_dir).await {
@@ -208,6 +210,7 @@ pub async fn build_ui_router(
         search_enabled: enable_search,
         search_embedding_model,
         code_execution_enabled: enable_code_execution,
+        shell_enabled: enable_shell,
         tool_dispatch_url,
     });
 

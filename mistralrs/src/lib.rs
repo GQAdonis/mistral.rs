@@ -239,19 +239,21 @@ pub use gguf_lora_model::GgufLoraModelBuilder;
 pub use gguf_xlora_model::GgufXLoraModelBuilder;
 pub use lora_model::LoraModelBuilder;
 pub use messages::{
-    EmbeddingRequest, EmbeddingRequestBuilder, EmbeddingRequestInput, MultimodalMessages,
-    RequestBuilder, RequestLike, TextMessageRole, TextMessages,
+    EmbeddingRequest, EmbeddingRequestBuilder, EmbeddingRequestInput, InputFile,
+    MultimodalMessages, RequestBuilder, RequestLike, TextMessageRole, TextMessages,
 };
 pub use mistralrs_core::{
     AgentPermission, AgentToolApproval, AgentToolApprovalAsyncCallback, AgentToolApprovalCallback,
     AgentToolApprovalDecision, AgentToolApprovalFuture, AgentToolApprovalHandler, AgentToolKind,
     AgentToolMetadata, AgentToolSource, CodeExecutionApproval, CodeExecutionApprovalCallback,
-    CodeExecutionConfig, CodeExecutionPermission, NetworkMode, SandboxPolicy,
+    CodeExecutionConfig, CodeExecutionPermission, NetworkMode, SandboxPolicy, ShellConfig,
+    ShellOptions, ShellSkillMount,
 };
 pub use mistralrs_core::{
     AgenticToolCallRecord, File, FileContent, FileSource, RequestedFile, MODEL_INLINE_BYTES,
     WIRE_EMBED_LIMIT_BYTES,
 };
+pub use mistralrs_core::{CalibrationAction, CalibrationStatus};
 pub use mistralrs_core::{
     McpClient, McpClientConfig, McpServerConfig, McpServerSource, McpToolInfo,
 };
@@ -260,6 +262,7 @@ pub use mistralrs_core::{
     ToolCallbackKind, ToolOutput,
 };
 pub use mistralrs_core::{SerializedSession, SerializedVideo};
+pub use mistralrs_core::{MISTRALRS_GIT_REVISION, MISTRALRS_VERSION};
 pub use model::{best_device, Model};
 pub use model_builder_trait::{AnyModelBuilder, MultiModelBuilder};
 pub use multimodal_model::{MultimodalModelBuilder, UqffMultimodalModelBuilder};
@@ -278,8 +281,8 @@ pub mod core;
 
 // ========== Response Types ==========
 pub use mistralrs_core::{
-    ChatCompletionChunkResponse, ChatCompletionResponse, Choice, ChunkChoice, CompletionResponse,
-    Delta, Logprobs, Response, ResponseMessage, TopLogprob, Usage,
+    BlockDenoisingProgress, ChatCompletionChunkResponse, ChatCompletionResponse, Choice,
+    ChunkChoice, CompletionResponse, Delta, Logprobs, Response, ResponseMessage, TopLogprob, Usage,
 };
 
 // ========== Request Types ==========
@@ -290,6 +293,7 @@ pub use mistralrs_core::{DrySamplingParams, ModelGenerationDefaults, SamplingPar
 
 // ========== Tool Types ==========
 pub use mistralrs_core::{
+    AllowedToolChoice, AllowedToolsMode, AllowedToolsToolChoice, AllowedToolsToolChoiceType,
     CalledFunction, Function, Tool, ToolCallResponse, ToolCallType, ToolChoice, ToolType,
 };
 

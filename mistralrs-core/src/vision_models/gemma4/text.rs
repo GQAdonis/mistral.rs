@@ -12,7 +12,7 @@ use std::{
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::Embedding;
 use mistralrs_quant::{
-    softcap, ColumnParallelLayer, GgufMatMul, QuantMethod, QuantMethodConfig, ReplicatedLayer,
+    softcap, ColumnParallelLayer, QuantMethod, QuantMethodConfig, ReplicatedLayer,
     RowParallelLayer, ShardedVarBuilder, UnquantLinear,
 };
 
@@ -25,14 +25,12 @@ use crate::{
     },
     moe::{MoEExperts, MoEExpertsConfig},
     paged_attention::{
-        AttentionBackendKind, AttentionImplementation, KvCacheLayout, ModelConfigLike,
-        ModelConfigMetadata, PagedAttention,
+        block_hash::MultimodalAttentionPolicy, AttentionBackendKind, AttentionImplementation,
+        KvCacheLayout, KvCacheTopology, ModelConfigLike, ModelConfigMetadata, PagedAttention,
     },
     pipeline::{
         extract_logits,
-        text_models_inputs_processor::{
-            FlashParams, PagedAttentionInputMetadata, FLASHINFER_PREFILL_MAX_GROUP_SIZE,
-        },
+        text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata},
         EitherCache, IsqModel, KvCache, ModelForwardContext, MultimodalModel, NormalCache,
         NormalCacheType, NormalLoadingMetadata,
     },
@@ -40,8 +38,6 @@ use crate::{
 };
 
 use super::config::Gemma4TextConfig;
-
-const GEMMA4_STANDARD_HD512_SHARED_KV_DONOR: bool = false;
 
 macro_rules! is_sliding {
     ($layer_idx:expr, $cfg:expr) => {
@@ -125,7 +121,7 @@ impl ProportionalRotaryEmbedding {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_qkv_norm_positions(
+    fn forward_qkv_norm(
         &self,
         q: &Tensor,
         k: &Tensor,
@@ -138,7 +134,7 @@ impl ProportionalRotaryEmbedding {
         v_eps: f64,
         positions: &Tensor,
     ) -> Result<(Tensor, Tensor, Tensor)> {
-        crate::layers::qkv_rms_norm_rope_positions(
+        crate::layers::qkv_rms_norm_rope(
             q,
             k,
             v,
@@ -155,14 +151,14 @@ impl ProportionalRotaryEmbedding {
         )
     }
 
-    fn forward_q_norm_positions(
+    fn forward_q_norm(
         &self,
         q: &Tensor,
         q_weight: &Tensor,
         q_eps: f64,
         positions: &Tensor,
     ) -> Result<Tensor> {
-        crate::layers::q_rms_norm_rope_positions(
+        crate::layers::q_rms_norm_rope(
             q,
             q_weight,
             q_eps,
@@ -173,14 +169,8 @@ impl ProportionalRotaryEmbedding {
         )
     }
 
-    pub(super) fn forward_q_positions(&self, q: &Tensor, positions: &Tensor) -> Result<Tensor> {
-        crate::layers::apply_rotary_positions_q(
-            q,
-            &self.cos,
-            &self.sin,
-            positions,
-            self.is_gpt_neox,
-        )
+    pub(super) fn forward_q(&self, q: &Tensor, positions: &Tensor) -> Result<Tensor> {
+        crate::layers::apply_rotary_q(q, &self.cos, &self.sin, positions, self.is_gpt_neox)
     }
 }
 
@@ -249,7 +239,7 @@ impl Gemma4Router {
 
 struct Attention {
     q_proj: Arc<dyn QuantMethod>,
-    k_proj: Arc<dyn QuantMethod>,
+    k_proj: Option<Arc<dyn QuantMethod>>,
     v_proj: Option<Arc<dyn QuantMethod>>,
     merged_qkv_proj: Option<crate::ops::MergedDenseProjection>,
     o_proj: Arc<dyn QuantMethod>,
@@ -262,8 +252,8 @@ struct Attention {
     paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
     q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    v_norm_rms: RmsNorm,
+    k_norm: Option<RmsNorm>,
+    v_norm_rms: Option<RmsNorm>,
     kv_shared_layer_index: Option<usize>,
     layer_idx: usize,
 }
@@ -307,39 +297,62 @@ impl Attention {
             comm,
             vb.pp("q_proj"),
         )?;
-        let kv_shard = mistralrs_quant::compute_kv_shard(num_kv_heads, head_dim, comm)?;
-        let k_proj = ColumnParallelLayer::new_with_shard(
-            hidden_sz,
-            num_kv_heads * head_dim,
-            &cfg.quantization_config,
-            bias,
-            comm,
-            kv_shard,
-            vb.pp("k_proj"),
-        )?;
 
-        let is_k_eq_v = !sliding && cfg.attention_k_eq_v;
-        let v_proj = if is_k_eq_v {
-            None
+        let is_shared = kv_shared_layer_index.is_some();
+        let (k_proj, v_proj, merged_qkv_proj, k_norm, v_norm_rms) = if is_shared {
+            (None, None, None, None, None)
         } else {
-            Some(ColumnParallelLayer::new_with_shard(
+            let kv_shard = mistralrs_quant::compute_kv_shard(num_kv_heads, head_dim, comm)?;
+            let k_proj = ColumnParallelLayer::new_with_shard(
                 hidden_sz,
                 num_kv_heads * head_dim,
                 &cfg.quantization_config,
                 bias,
                 comm,
                 kv_shard,
-                vb.pp("v_proj"),
-            )?)
-        };
-        let merged_qkv_proj = if kv_shared_layer_index.is_none() {
-            if let Some(v_proj) = v_proj.as_ref() {
-                crate::ops::MergedDenseProjection::new(&[&*q_proj, &*k_proj, &**v_proj])?
+                vb.pp("k_proj"),
+            )?;
+
+            let is_k_eq_v = !sliding && cfg.attention_k_eq_v;
+            let v_proj = if is_k_eq_v {
+                None
             } else {
-                crate::ops::MergedDenseProjection::new(&[&*q_proj, &*k_proj])?
-            }
-        } else {
-            None
+                Some(ColumnParallelLayer::new_with_shard(
+                    hidden_sz,
+                    num_kv_heads * head_dim,
+                    &cfg.quantization_config,
+                    bias,
+                    comm,
+                    kv_shard,
+                    vb.pp("v_proj"),
+                )?)
+            };
+            let merged_qkv_proj = if let Some(v_proj) = v_proj.as_ref() {
+                crate::ops::MergedDenseProjection::new(&[
+                    q_proj.as_ref(),
+                    k_proj.as_ref(),
+                    v_proj.as_ref(),
+                ])?
+            } else {
+                crate::ops::MergedDenseProjection::new(&[q_proj.as_ref(), k_proj.as_ref()])?
+            };
+            let k_norm = RmsNorm::new(
+                head_dim,
+                cfg.rms_norm_eps,
+                mapper.set_device(layer_idx, vb.pp("k_norm"), false),
+            )?;
+            let v_dev = mapper
+                .device_for(layer_idx, false)
+                .unwrap_or(&candle_core::Device::Cpu);
+            let v_norm_weight = Tensor::ones(head_dim, vb.dtype(), v_dev)?;
+            let v_norm_rms = RmsNorm::from_w(v_norm_weight, cfg.rms_norm_eps)?;
+            (
+                Some(k_proj),
+                v_proj,
+                merged_qkv_proj,
+                Some(k_norm),
+                Some(v_norm_rms),
+            )
         };
 
         let o_proj = RowParallelLayer::new(
@@ -362,17 +375,6 @@ impl Attention {
             cfg.rms_norm_eps,
             mapper.set_device(layer_idx, vb.pp("q_norm"), false),
         )?;
-        let k_norm = RmsNorm::new(
-            head_dim,
-            cfg.rms_norm_eps,
-            mapper.set_device(layer_idx, vb.pp("k_norm"), false),
-        )?;
-        // V norm: fused RmsNorm with weight=1.0 (no learned parameter)
-        let v_dev = mapper
-            .device_for(layer_idx, false)
-            .unwrap_or(&candle_core::Device::Cpu);
-        let v_norm_weight = Tensor::ones(head_dim, vb.dtype(), v_dev)?;
-        let v_norm_rms = RmsNorm::from_w(v_norm_weight, cfg.rms_norm_eps)?;
         let num_heads = num_heads / comm.world_size();
         let num_kv_heads = (num_kv_heads / comm.world_size()).max(1);
 
@@ -408,6 +410,10 @@ impl Attention {
         })
     }
 
+    fn force_eager_prefill(&self) -> bool {
+        !self.is_sliding && self.head_dim > 512
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -430,12 +436,15 @@ impl Attention {
                 let v = parts.next().unwrap_or_else(|| k.clone());
                 Some((q, k, v))
             } else {
-                self.v_proj
-                    .as_ref()
-                    .map(|v_proj| {
-                        crate::ops::qkv_projections(xs, &*self.q_proj, &*self.k_proj, &**v_proj)
-                    })
-                    .transpose()?
+                match (self.k_proj.as_ref(), self.v_proj.as_ref()) {
+                    (Some(k_proj), Some(v_proj)) => Some(crate::ops::qkv_projections(
+                        xs,
+                        self.q_proj.as_ref(),
+                        k_proj.as_ref(),
+                        v_proj.as_ref(),
+                    )?),
+                    _ => None,
+                }
             }
         } else {
             None
@@ -459,7 +468,11 @@ impl Attention {
             let (k, v) = if let Some((_, k, v)) = qkv {
                 (k, v)
             } else {
-                let k = self.k_proj.forward(xs)?;
+                let k_proj = self
+                    .k_proj
+                    .as_ref()
+                    .expect("Gemma4 non-shared attention missing k_proj");
+                let k = k_proj.forward(xs)?;
                 let v = if let Some(ref v_proj) = self.v_proj {
                     v_proj.forward(xs)?
                 } else {
@@ -487,23 +500,31 @@ impl Attention {
 
         if self.is_sliding {
             if let (Some(k_val), Some(v_val)) = (k.take(), v.take()) {
-                let (q_rot, k_rot, v_norm) = self.rotary_emb_local.forward_qkv_norm_positions(
+                let k_norm = self
+                    .k_norm
+                    .as_ref()
+                    .expect("Gemma4 non-shared attention missing k_norm");
+                let v_norm_rms = self
+                    .v_norm_rms
+                    .as_ref()
+                    .expect("Gemma4 non-shared attention missing v_norm");
+                let (q_rot, k_rot, v_norm) = self.rotary_emb_local.forward_qkv_norm(
                     &q,
                     &k_val,
                     &v_val,
                     self.q_norm.weight(),
-                    self.k_norm.weight(),
-                    self.v_norm_rms.weight(),
+                    k_norm.weight(),
+                    v_norm_rms.weight(),
                     self.q_norm.eps(),
-                    self.k_norm.eps(),
-                    self.v_norm_rms.eps(),
+                    k_norm.eps(),
+                    v_norm_rms.eps(),
                     rope_positions,
                 )?;
                 q = q_rot;
                 k = Some(k_rot);
                 v = Some(v_norm);
             } else {
-                q = self.rotary_emb_local.forward_q_norm_positions(
+                q = self.rotary_emb_local.forward_q_norm(
                     &q,
                     self.q_norm.weight(),
                     self.q_norm.eps(),
@@ -512,23 +533,31 @@ impl Attention {
             }
         } else {
             if let (Some(k_val), Some(v_val)) = (k.take(), v.take()) {
-                let (q_rot, k_rot, v_norm) = self.rotary_emb_global.forward_qkv_norm_positions(
+                let k_norm = self
+                    .k_norm
+                    .as_ref()
+                    .expect("Gemma4 non-shared attention missing k_norm");
+                let v_norm_rms = self
+                    .v_norm_rms
+                    .as_ref()
+                    .expect("Gemma4 non-shared attention missing v_norm");
+                let (q_rot, k_rot, v_norm) = self.rotary_emb_global.forward_qkv_norm(
                     &q,
                     &k_val,
                     &v_val,
                     self.q_norm.weight(),
-                    self.k_norm.weight(),
-                    self.v_norm_rms.weight(),
+                    k_norm.weight(),
+                    v_norm_rms.weight(),
                     self.q_norm.eps(),
-                    self.k_norm.eps(),
-                    self.v_norm_rms.eps(),
+                    k_norm.eps(),
+                    v_norm_rms.eps(),
                     rope_positions,
                 )?;
                 q = q_rot;
                 k = Some(k_rot);
                 v = Some(v_norm);
             } else {
-                q = self.rotary_emb_global.forward_q_norm_positions(
+                q = self.rotary_emb_global.forward_q_norm(
                     &q,
                     self.q_norm.weight(),
                     self.q_norm.eps(),
@@ -670,31 +699,7 @@ impl Attention {
                     None => AttentionMask::None,
                 };
 
-                // Gemma 4 attention scores reach magnitude 15-20 with
-                // softmax_scale=1. At that range BF16 precision is ~0.15,
-                // so the Metal SDPA vector kernel (F32 internally) resolves
-                // score differences that a BF16 matmul rounds away,
-                // producing different softmax winners. Promote to F32 during
-                // decode so both code paths agree. Speculative verification is
-                // also decode: it verifies a short continuation chunk against
-                // an existing KV cache, so it needs the same numerics.
-                let is_short_decode = q_len <= 16 && k.dim(2)? > q_len;
-                let f32_upcast = is_short_decode && q.dtype() != DType::F32;
-                if f32_upcast {
-                    let q32 = q.to_dtype(DType::F32)?;
-                    let k32 = k.to_dtype(DType::F32)?;
-                    let v32 = v.to_dtype(DType::F32)?;
-                    let mask32 = match &mask {
-                        AttentionMask::Custom(mask) => {
-                            AttentionMask::Custom(mask.to_dtype(DType::F32)?)
-                        }
-                        other => other.clone(),
-                    };
-                    Sdpa.run_attention(&q32, &k32, &v32, &mask32, flash_params, &self.sdpa_params)?
-                        .to_dtype(q.dtype())?
-                } else {
-                    Sdpa.run_attention(&q, &k, &v, &mask, flash_params, &self.sdpa_params)?
-                }
+                Sdpa.run_attention(&q, &k, &v, &mask, flash_params, &self.sdpa_params)?
             }
         };
 
@@ -707,6 +712,132 @@ impl Attention {
         };
         let res = self.o_proj.forward(&attn_output)?;
         Ok(res)
+    }
+}
+
+impl Attention {
+    /// Bidirectional canvas attention for block-diffusion decoding: the batch holds N
+    /// sequences with EQUAL context length (scheduler buckets guarantee it), so queries are
+    /// [N, heads, q_len, hd] and `cached_kv` is one batched [N, kv_heads, ctx, hd] snapshot.
+    /// One flash call, causal=false; the cache is read but never written.
+    pub(in crate::vision_models) fn forward_canvas(
+        &self,
+        xs: &Tensor,
+        rope_positions: &Tensor,
+        cached_kv: Option<&(Tensor, Tensor)>,
+        flash_params: &FlashParams,
+    ) -> Result<Tensor> {
+        let (b_sz, q_len, _) = xs.dims3()?;
+
+        let (q, k, v) = if let Some(merged_qkv_proj) = &self.merged_qkv_proj {
+            let mut parts = merged_qkv_proj.forward(xs)?.into_iter();
+            let q = parts.next().unwrap();
+            let k = parts.next().unwrap();
+            let v = parts.next().unwrap_or_else(|| k.clone());
+            (q, k, v)
+        } else {
+            let k_proj = self
+                .k_proj
+                .as_ref()
+                .expect("Gemma4 canvas attention missing k_proj");
+            let k = k_proj.forward(xs)?;
+            let v = if let Some(ref v_proj) = self.v_proj {
+                v_proj.forward(xs)?
+            } else {
+                k.clone()
+            };
+            (self.q_proj.forward(xs)?, k, v)
+        };
+        let q = q
+            .reshape((b_sz, q_len, self.num_heads, self.head_dim))?
+            .transpose(1, 2)?;
+        let k = k
+            .reshape((b_sz, q_len, self.num_kv_heads, self.head_dim))?
+            .transpose(1, 2)?;
+        let v = v
+            .reshape((b_sz, q_len, self.num_kv_heads, self.head_dim))?
+            .transpose(1, 2)?;
+
+        let (q, mut k, mut v) = if self.is_sliding {
+            let k_norm = self
+                .k_norm
+                .as_ref()
+                .expect("Gemma4 canvas attention missing k_norm");
+            let v_norm_rms = self
+                .v_norm_rms
+                .as_ref()
+                .expect("Gemma4 canvas attention missing v_norm");
+            self.rotary_emb_local.forward_qkv_norm(
+                &q,
+                &k,
+                &v,
+                self.q_norm.weight(),
+                k_norm.weight(),
+                v_norm_rms.weight(),
+                self.q_norm.eps(),
+                k_norm.eps(),
+                v_norm_rms.eps(),
+                rope_positions,
+            )?
+        } else {
+            let k_norm = self
+                .k_norm
+                .as_ref()
+                .expect("Gemma4 canvas attention missing k_norm");
+            let v_norm_rms = self
+                .v_norm_rms
+                .as_ref()
+                .expect("Gemma4 canvas attention missing v_norm");
+            self.rotary_emb_global.forward_qkv_norm(
+                &q,
+                &k,
+                &v,
+                self.q_norm.weight(),
+                k_norm.weight(),
+                v_norm_rms.weight(),
+                self.q_norm.eps(),
+                k_norm.eps(),
+                v_norm_rms.eps(),
+                rope_positions,
+            )?
+        };
+
+        if let Some((ck, cv)) = cached_kv {
+            let (mut ck, mut cv) = (ck.clone(), cv.clone());
+            // Sliding layers see an anchored window: the last `sliding_window` cached tokens,
+            // shared by every canvas query. Rotating caches are already at most the window.
+            if let (true, Some(window)) = (self.is_sliding, self.sdpa_params.sliding_window) {
+                let cache_len = ck.dim(2)?;
+                if cache_len > window {
+                    ck = ck.narrow(2, cache_len - window, window)?;
+                    cv = cv.narrow(2, cache_len - window, window)?;
+                }
+            }
+            k = Tensor::cat(&[&ck.to_device(k.device())?, &k], 2)?;
+            v = Tensor::cat(&[&cv.to_device(v.device())?, &v], 2)?;
+        }
+
+        // The anchored cache window above already implements the sliding rule; per-query
+        // windows inside the canvas must NOT apply (the canvas is fully bidirectional).
+        let sdpa_params = SdpaParams {
+            sliding_window: None,
+            n_kv_groups: self.sdpa_params.n_kv_groups,
+            softcap: self.sdpa_params.softcap,
+            softmax_scale: self.sdpa_params.softmax_scale,
+            sinks: self.sdpa_params.sinks.clone(),
+        };
+        let attn_output = Sdpa
+            .run_attention(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::None,
+                Some(flash_params),
+                &sdpa_params,
+            )?
+            .transpose(1, 2)?
+            .reshape((b_sz, q_len, ()))?;
+        self.o_proj.forward(&attn_output)
     }
 }
 
@@ -958,14 +1089,13 @@ impl DecoderLayer {
         kv_caches: &mut [KvCache],
         metadata: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
         flash_params: Option<&FlashParams>,
+        layer_scalar_override: Option<&Tensor>,
     ) -> Result<(Tensor, Option<Tensor>)> {
-        let mut xs = xs.clone();
-
         let residual = xs.clone();
         let normed = if let Some(input_normed) = input_normed {
             input_normed.clone()
         } else {
-            self.input_layernorm.forward(&xs)?
+            self.input_layernorm.forward(xs)?
         };
         let attn_out = self.self_attn.forward(
             &normed,
@@ -984,7 +1114,46 @@ impl DecoderLayer {
                 &residual,
                 &self.pre_feedforward_layernorm,
             )?;
-        xs = post_attn;
+
+        self.forward_post_attn(
+            post_attn,
+            pre_ff_normed,
+            next_input_layernorm,
+            per_layer_input,
+            layer_scalar_override,
+        )
+    }
+
+    /// Block-diffusion canvas pass: bidirectional attention reading the KV cache without
+    /// writing it, then the standard FFN/MoE flow.
+    pub(in crate::vision_models) fn forward_canvas(
+        &self,
+        xs: &Tensor,
+        rope_positions: &Tensor,
+        cached_kv: Option<&(Tensor, Tensor)>,
+        flash_params: &FlashParams,
+    ) -> Result<Tensor> {
+        let normed = self.input_layernorm.forward(xs)?;
+        let attn_out =
+            self.self_attn
+                .forward_canvas(&normed, rope_positions, cached_kv, flash_params)?;
+        let (post_attn, pre_ff_normed) = self
+            .post_attention_layernorm
+            .forward_residual_then_rms_norm(&attn_out, xs, &self.pre_feedforward_layernorm)?;
+        let (out, _) = self.forward_post_attn(post_attn, pre_ff_normed, None, None, None)?;
+        Ok(out)
+    }
+
+    fn forward_post_attn(
+        &self,
+        xs: Tensor,
+        pre_ff_normed: Tensor,
+        next_input_layernorm: Option<&RmsNorm>,
+        per_layer_input: Option<&Tensor>,
+        layer_scalar_override: Option<&Tensor>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let mut xs = xs;
+        let layer_scalar = layer_scalar_override.or(self.layer_scalar.as_ref());
 
         // Feedforward
         let residual = xs.clone();
@@ -1032,8 +1201,7 @@ impl DecoderLayer {
             // Dense path: MLP only
             let mlp_out = self.mlp.forward(&pre_ff_normed)?;
             if self.per_layer_input_gate.is_none() {
-                if let (Some(next_norm), Some(scalar)) = (next_input_layernorm, &self.layer_scalar)
-                {
+                if let (Some(next_norm), Some(scalar)) = (next_input_layernorm, layer_scalar) {
                     layer_scalar_applied = true;
                     let (out, normed) = self
                         .post_feedforward_layernorm
@@ -1076,7 +1244,7 @@ impl DecoderLayer {
                 // projection: Linear(ple_dim -> hidden_size)
                 let projected = proj.forward(&gated)?;
                 // post-norm + residual
-                xs = if let Some(ref scalar) = self.layer_scalar {
+                xs = if let Some(scalar) = layer_scalar {
                     layer_scalar_applied = true;
                     if let Some(next_norm) = next_input_layernorm {
                         let (out, normed) = norm.forward_residual_scaled_then_rms_norm(
@@ -1103,7 +1271,7 @@ impl DecoderLayer {
 
         // Apply layer scalar
         if !layer_scalar_applied {
-            if let Some(ref scalar) = self.layer_scalar {
+            if let Some(scalar) = layer_scalar {
                 xs = xs.broadcast_mul(scalar)?;
             }
         }
@@ -1122,8 +1290,7 @@ struct Gemma4ModelConfigLike {
     per_layer_num_kv_heads: Vec<usize>,
     per_layer_k_head_dim: Vec<usize>,
     per_layer_v_head_dim: Vec<usize>,
-    per_layer_uses_own_kv_cache: Vec<bool>,
-    per_layer_donates_shared_kv: Vec<bool>,
+    kv_cache_topology: KvCacheTopology,
 }
 
 fn gemma4_attention_backend_for_layer(
@@ -1133,26 +1300,14 @@ fn gemma4_attention_backend_for_layer(
     if !cfg!(feature = "cuda") || !crate::perf_flags::flashinfer_decode_enabled() {
         return AttentionBackendKind::Standard;
     }
-    if GEMMA4_STANDARD_HD512_SHARED_KV_DONOR
-        && config
-            .per_layer_donates_shared_kv
-            .get(layer_idx)
-            .copied()
-            .unwrap_or(false)
-        && config.k_head_dim_for_layer(layer_idx) == 512
-    {
-        return AttentionBackendKind::Standard;
-    }
     let q_heads = config.num_attn_heads();
     let kv_heads = config.num_kv_heads_for_layer(layer_idx);
     let head_dim = config.k_head_dim_for_layer(layer_idx);
     if kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return AttentionBackendKind::Standard;
     }
-    let q_group = q_heads / kv_heads;
     if config.v_head_dim_for_layer(layer_idx) == head_dim
         && matches!(head_dim, 64 | 128 | 256 | 512)
-        && q_group <= FLASHINFER_PREFILL_MAX_GROUP_SIZE
     {
         AttentionBackendKind::FlashInfer
     } else {
@@ -1210,11 +1365,12 @@ impl ModelConfigLike for Gemma4ModelConfigLike {
             .unwrap_or(self.base.v_head_dim)
     }
 
-    fn uses_own_kv_cache_for_layer(&self, layer_idx: usize) -> bool {
-        self.per_layer_uses_own_kv_cache
-            .get(layer_idx)
-            .copied()
-            .unwrap_or(true)
+    fn has_kv_cache_sharing(&self) -> bool {
+        self.kv_cache_topology.has_shared_layers()
+    }
+
+    fn kv_cache_topology(&self) -> KvCacheTopology {
+        self.kv_cache_topology.clone()
     }
 
     fn attention_backend_kind(&self) -> AttentionBackendKind {
@@ -1412,6 +1568,15 @@ impl TextModel {
                 )
             });
         }
+        if cfg.enable_moe_block {
+            crate::moe::prelog_moe_backend(
+                normal_loading_metadata.real_device.clone(),
+                vb_m.dtype(),
+                normal_loading_metadata.loading_isq,
+                &cfg.quantization_config,
+                cfg.hidden_activation,
+            );
+        }
         let vb_l = vb_m.pp("layers");
         let layers = NiceProgressBar::<_, 'b'>(
             0..cfg.num_hidden_layers,
@@ -1473,21 +1638,19 @@ impl TextModel {
                 mapper.set_nm_device(vb_m.pp("lm_head"), normal_loading_metadata.loading_isq),
             )?
         } else {
-            let embed_weight = mapper.cast_nm_device(embed_tokens.embeddings(), false)?;
-            if normal_loading_metadata.loading_isq && embed_weight.device().is_cuda() {
-                let w_f32 = embed_weight.to_dtype(DType::F32)?;
-                let q_weight = candle_core::quantized::QTensor::quantize(
-                    &w_f32,
-                    candle_core::quantized::GgmlDType::Q8_0,
-                )?;
-                Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf {
-                    q_weight: Arc::new(q_weight),
-                    b: None,
-                })?) as Arc<dyn QuantMethod>
+            let embed_weight = mapper.cast_nm_device(
+                embed_tokens.embeddings(),
+                normal_loading_metadata.loading_isq,
+            )?;
+            let lin = candle_nn::Linear::new(embed_weight, None);
+            if cfg.keep_tied_lm_head_unquantized {
+                Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(lin))?)
+                    as Arc<dyn QuantMethod>
             } else {
-                Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
-                    candle_nn::Linear::new(embed_weight, None),
-                ))?) as Arc<dyn QuantMethod>
+                ReplicatedLayer::from_linear(
+                    lin,
+                    mapper.set_nm_device(vb_m.pp("lm_head"), normal_loading_metadata.loading_isq),
+                )?
             }
         };
 
@@ -1542,8 +1705,7 @@ impl TextModel {
         let mut per_layer_num_kv_heads = Vec::with_capacity(cfg.num_hidden_layers);
         let mut per_layer_k_head_dim = Vec::with_capacity(cfg.num_hidden_layers);
         let mut per_layer_v_head_dim = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut per_layer_uses_own_kv_cache = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut per_layer_donates_shared_kv = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut kv_cache_layer_owners = Vec::with_capacity(cfg.num_hidden_layers);
         let cache_types = (0..cfg.num_hidden_layers)
             .map(|layer_idx| {
                 let world_size = mapper.get_comm_for(layer_idx)?.world_size();
@@ -1563,13 +1725,11 @@ impl TextModel {
                 per_layer_num_kv_heads.push((num_kv_heads / world_size).max(1));
                 per_layer_k_head_dim.push(head_dim);
                 per_layer_v_head_dim.push(head_dim);
-                per_layer_donates_shared_kv.push(donor_layers.contains(&layer_idx));
-
                 if let Some(owner) = kv_shared_layer_index(cfg, layer_idx)? {
-                    per_layer_uses_own_kv_cache.push(false);
+                    kv_cache_layer_owners.push(owner);
                     Ok(NormalCacheType::Shared { owner })
                 } else if is_sliding {
-                    per_layer_uses_own_kv_cache.push(true);
+                    kv_cache_layer_owners.push(layer_idx);
                     if donor_layers.contains(&layer_idx) {
                         // Donor for shared layers: full cache so consumers see
                         // the entire sequence. SWA masking still applied via
@@ -1583,7 +1743,7 @@ impl TextModel {
                         })
                     }
                 } else {
-                    per_layer_uses_own_kv_cache.push(true);
+                    kv_cache_layer_owners.push(layer_idx);
                     Ok(NormalCacheType::Normal {
                         max_seq_len: cfg.max_position_embeddings,
                     })
@@ -1608,8 +1768,7 @@ impl TextModel {
                 per_layer_num_kv_heads,
                 per_layer_k_head_dim,
                 per_layer_v_head_dim,
-                per_layer_uses_own_kv_cache,
-                per_layer_donates_shared_kv,
+                kv_cache_topology: KvCacheTopology::from_layer_owners(kv_cache_layer_owners),
             });
 
         Ok(Self {
@@ -1643,6 +1802,11 @@ impl TextModel {
             model_config,
             mapper,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn supports_cuda_decode_graphs(&self) -> bool {
+        true
     }
 
     pub fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {
@@ -1734,8 +1898,12 @@ impl TextModel {
         seqlen_offsets: &[usize],
         metadata: Option<&PagedAttentionInputMetadata>,
         has_bidirectional: bool,
+        requires_full_prefill_queries: bool,
     ) -> Result<Option<KvSharingFastPrefillPlan>> {
-        if std::env::var("MISTRALRS_GEMMA4_DISABLE_FAST_PREFILL").is_ok() || has_bidirectional {
+        if requires_full_prefill_queries
+            || has_bidirectional
+            || metadata.is_some_and(|metadata| metadata.has_noncausal_mm_context)
+        {
             return Ok(None);
         }
         let (b_sz, q_len) = input_ids.dims2()?;
@@ -1790,13 +1958,42 @@ impl TextModel {
             .unwrap_or(self.layers.len())
     }
 
+    fn contains_vision_tokens(&self, input_ids: &Tensor) -> Result<bool> {
+        let Some(image_token_id) = self.image_token_id.map(|id| id as u32) else {
+            return Ok(false);
+        };
+        let video_token_id = self.video_token_id.map(|id| id as u32);
+        let ids = input_ids
+            .flatten_all()?
+            .to_dtype(DType::U32)?
+            .to_vec1::<u32>()?;
+        Ok(ids
+            .iter()
+            .any(|&id| id == image_token_id || video_token_id == Some(id)))
+    }
+
     pub fn forward_embeds(
+        &self,
+        input_ids: &Tensor,
+        ple_input_ids: &Tensor,
+        xs: Tensor,
+        ctx: &mut ModelForwardContext<'_>,
+        has_images: bool,
+    ) -> Result<Tensor> {
+        self.forward_embeds_scaled(input_ids, ple_input_ids, xs, ctx, has_images, None)
+    }
+
+    /// `forward_embeds` with per-layer scalar overrides, used by DiffusionGemma's encoder
+    /// mode (the shared backbone holds the decoder's scalars; the encoder has its own).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::vision_models) fn forward_embeds_scaled(
         &self,
         input_ids: &Tensor,
         ple_input_ids: &Tensor,
         mut xs: Tensor,
         ctx: &mut ModelForwardContext<'_>,
         has_images: bool,
+        layer_scalar_overrides: Option<&[Tensor]>,
     ) -> Result<Tensor> {
         let cache = &mut self.cache.normal().0;
         let mut context_lens = ctx.context_lens().to_vec();
@@ -1805,26 +2002,38 @@ impl TextModel {
         // Compute PLE per-layer inputs
         let per_layer_inputs = self.compute_ple(ple_input_ids, &xs)?;
 
-        // Larger Gemma 4 variants use a mixed causal/bidirectional mask for
-        // vision (image + video) soft tokens during prefill. Flash attention
-        // cannot consume per-token overrides, so we materialize real masks when
-        // any vision tokens are present (`has_images` covers both modalities).
         let q_len = input_ids.dim(1)?;
-        let has_bidirectional = self.use_bidirectional_vision_attention && has_images && q_len > 1;
+        // Paged metadata already knows whether noncausal mm tokens reach this chunk's queries;
+        // scanning input_ids would cost a GPU->CPU sync on every prefill chunk.
+        let has_vision_tokens = q_len > 1
+            && match ctx.paged_input_metadata() {
+                Some(metadata) => metadata.has_noncausal_mm_context,
+                None => self.contains_vision_tokens(input_ids)?,
+            };
+        let is_non_causal_media_chunk = ctx.prompt_chunk_attention_policy()
+            == MultimodalAttentionPolicy::NonCausal
+            && q_len > 1;
+        let has_bidirectional = self.use_bidirectional_vision_attention
+            && (has_images || is_non_causal_media_chunk || has_vision_tokens)
+            && q_len > 1
+            && self.image_token_id.is_some();
+        let use_paged_mm_prefix_path = has_bidirectional
+            && ctx.is_paged()
+            && xs.device().is_cuda()
+            && crate::using_flash_attn();
         let mask_cache = ctx.mask_cache(cache);
 
-        // Non-causal flash params used for the bidirectional-attention path so
-        // that the paged-attention gather path does NOT force causal=true (which
-        // would undo the bidirectional overrides in the materialized masks).
         let bidir_flash = FlashParams::empty(false);
         let force_eager_full_attention = self
             .layers
             .iter()
-            .any(|layer| !layer.self_attn.is_sliding && layer.self_attn.head_dim > 512);
+            .any(|layer| layer.self_attn.force_eager_prefill());
         let is_paged_decode = ctx.is_paged() && q_len == 1 && !ctx.is_first_prompt_chunk();
         let is_paged_prefill_chunk = ctx.is_paged() && q_len > 1 && !ctx.is_first_prompt_chunk();
 
-        let (attention_mask, sliding_attention_mask, layer_flash_params) = if has_bidirectional {
+        let (attention_mask, sliding_attention_mask, layer_flash_params) = if has_bidirectional
+            && !use_paged_mm_prefix_path
+        {
             let attention_mask = CausalMasker.make_causal_mask(
                 input_ids,
                 &mask_cache,
@@ -1834,6 +2043,17 @@ impl TextModel {
                     ..Default::default()
                 },
             )?;
+            let attention_mask = match attention_mask {
+                AttentionMask::Custom(m) => {
+                    AttentionMask::Custom(Self::apply_image_bidirectional_mask(
+                        &m,
+                        input_ids,
+                        self.image_token_id.expect("missing image token id"),
+                        self.video_token_id,
+                    )?)
+                }
+                other => other,
+            };
 
             let sliding_attention_mask = CausalMasker.make_causal_mask(
                 input_ids,
@@ -1873,7 +2093,7 @@ impl TextModel {
                 &mask_cache,
                 xs.dtype(),
                 &CausalMaskConfig {
-                    force_custom: force_eager_full_attention || is_paged_prefill_chunk,
+                    force_custom: force_eager_full_attention,
                     ..Default::default()
                 },
             )?;
@@ -1892,7 +2112,7 @@ impl TextModel {
                 xs.dtype(),
                 &CausalMaskConfig {
                     sliding_window: Some(self.sliding_window),
-                    force_custom: is_paged_prefill_chunk,
+                    force_custom: false,
                 },
             )?;
             let sliding_attention_mask = if is_first || is_paged_prefill_chunk {
@@ -1916,6 +2136,7 @@ impl TextModel {
             ctx.seqlen_offsets(),
             ctx.paged_input_metadata(),
             has_bidirectional,
+            ctx.requires_full_prefill_queries(),
         )?;
         let mut reduced_to_logits = false;
         let no_attention_mask = AttentionMask::None;
@@ -1954,13 +2175,8 @@ impl TextModel {
                     self.mapper.map(pli, i)
                 })
                 .transpose()?;
-            // In the bidirectional path, only sliding-attention layers use the
-            // non-causal flash params (matching HF which only applies the
-            // bidirectional mask override to sliding_attention, not full_attention).
             let this_layer_flash = if reduced_to_logits {
                 None
-            } else if has_bidirectional && !layer.self_attn.is_sliding {
-                Some(&flash_params)
             } else {
                 layer_flash_params
             };
@@ -1973,13 +2189,14 @@ impl TextModel {
                         .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?
                         .clone()
                 } else {
-                    ctx.rope_positions_from_offsets(
+                    ctx.text_positions_from_offsets(
                         plan.query_selection.seqlen_offsets.as_slice(),
+                        xs.dim(1)?,
                         xs.device(),
                     )?
                 }
             } else {
-                ctx.rope_positions(xs.device())?
+                ctx.text_positions(xs.device(), xs.dim(1)?)?
                     .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?
                     .clone()
             };
@@ -2022,6 +2239,7 @@ impl TextModel {
                     })
                 },
                 this_layer_flash,
+                layer_scalar_overrides.map(|scalars| &scalars[i]),
             )?;
             xs = layer_out;
             input_normed = next_normed;
@@ -2097,62 +2315,83 @@ impl TextModel {
         let override_bool = override_mask.to_dtype(candle_core::DType::U8)?;
         override_bool.where_cond(&zero, causal_mask)
     }
-}
 
-// ────────────────────────────────────────────────────────────────────────────
-//  IsqModel
-// ────────────────────────────────────────────────────────────────────────────
-
-impl IsqModel for TextModel {
-    fn get_layers(
-        &mut self,
-    ) -> (
-        Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
-        &dyn DeviceMapper,
-    ) {
-        let mut tensors = Vec::new();
-        // Keep Gemma 4's tied output projection in BF16. Quantizing the
-        // enormous tied lm_head destabilizes low-bit decoding first, which is
-        // especially visible around rare control tokens.
-        if !self.lm_head_is_tied {
-            tensors.push((&mut self.lm_head, None));
+    /// Block-diffusion canvas pass over already-embedded (and self-conditioned) canvas
+    /// inputs. Bidirectional attention over [cached context + canvas], cache read-only.
+    /// Returns softcapped logits for every canvas position.
+    pub(in crate::vision_models) fn forward_canvas_embeds(
+        &self,
+        mut xs: Tensor,
+        rope_positions: &Tensor,
+        canvas_kv: &[(Tensor, Tensor)],
+    ) -> Result<Tensor> {
+        let flash_params = FlashParams::empty(false);
+        for (i, layer) in self.layers.iter().enumerate() {
+            xs = self.mapper.map(xs, i)?;
+            let positions = rope_positions.to_device(xs.device())?;
+            xs = layer.forward_canvas(&xs, &positions, canvas_kv.get(i), &flash_params)?;
         }
-        if let Some(ref mut proj) = self.per_layer_model_projection {
-            tensors.push((proj, None));
+        let xs = xs.to_device(&self.device)?.apply(&self.norm)?;
+        let mut logits = self.lm_head.forward(&xs)?;
+        if let Some(cap) = self.final_logit_softcapping {
+            logits = softcap(&logits, cap as f32)?;
         }
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            tensors.push((&mut layer.self_attn.q_proj, Some(i)));
-            tensors.push((&mut layer.self_attn.k_proj, Some(i)));
-            if let Some(ref mut v) = layer.self_attn.v_proj {
-                tensors.push((v, Some(i)));
-            }
-            tensors.push((&mut layer.self_attn.o_proj, Some(i)));
-            tensors.extend(
-                layer
-                    .mlp
-                    .get_isq_layers()
-                    .into_iter()
-                    .map(|m| (m, Some(i)))
-                    .collect::<Vec<_>>(),
-            );
-            if let Some(ref mut moe) = layer.moe_block {
-                tensors.extend(
-                    moe.get_isq_layers()
-                        .into_iter()
-                        .map(|m| (m, Some(i)))
-                        .collect::<Vec<_>>(),
-                );
-            }
-            if let Some(ref mut gate) = layer.per_layer_input_gate {
-                tensors.push((gate, Some(i)));
-            }
-            if let Some(ref mut proj) = layer.per_layer_projection {
-                tensors.push((proj, Some(i)));
-            }
-        }
-        (tensors, &*self.mapper)
+        Ok(logits)
     }
 
+    pub(in crate::vision_models) fn embedding(&self) -> &ScaledEmbedding {
+        &self.embed_tokens
+    }
+
+    /// Snapshot the frozen encoder cache for a batch of sequences with EQUAL context
+    /// length: one contiguous [N, kv_heads, kv_len, head_size] pair per layer. Paged caches
+    /// gather all sequences in a single kernel call per layer.
+    pub(in crate::vision_models) fn gather_canvas_kv(
+        &self,
+        ctx: &mut ModelForwardContext<'_>,
+        num_seqs: usize,
+        kv_len: usize,
+    ) -> Result<Vec<(Tensor, Tensor)>> {
+        let mut snapshot = Vec::with_capacity(self.layers.len());
+        if ctx.is_paged() {
+            for (i, layer) in self.layers.iter().enumerate() {
+                let ((key_cache, value_cache), metadata) = ctx.paged_layer(i).ok_or_else(|| {
+                    candle_core::Error::Msg("missing paged layer cache for canvas".to_string())
+                })?;
+                let paged = layer
+                    .self_attn
+                    .paged_attn
+                    .as_ref()
+                    .expect("paged metadata implies paged attention layers");
+                let dtype = layer.self_attn.q_norm.weight().dtype();
+                snapshot.push(paged.gather_canvas_kv(
+                    &key_cache,
+                    &value_cache,
+                    metadata,
+                    num_seqs,
+                    kv_len,
+                    dtype,
+                )?);
+            }
+        } else {
+            let cache = &self.cache.normal().0;
+            for kv in cache.iter() {
+                let (Some(k), Some(v)) = (kv.k()?, kv.v()?) else {
+                    candle_core::bail!("empty KV cache during canvas generation");
+                };
+                let (k, v) = if k.dim(2)? > kv_len && !kv.is_rotating() {
+                    (k.narrow(2, 0, kv_len)?, v.narrow(2, 0, kv_len)?)
+                } else {
+                    (k, v)
+                };
+                snapshot.push((k, v));
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+impl IsqModel for TextModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
 
@@ -2175,10 +2414,9 @@ impl IsqModel for TextModel {
                 .pp("self_attn")
                 .pp("q_norm")
                 .add(&layer.self_attn.q_norm);
-            uvb_l
-                .pp("self_attn")
-                .pp("k_norm")
-                .add(&layer.self_attn.k_norm);
+            if let Some(ref k_norm) = layer.self_attn.k_norm {
+                uvb_l.pp("self_attn").pp("k_norm").add(k_norm);
+            }
             uvb_l.pp("input_layernorm").add(&layer.input_layernorm);
             uvb_l
                 .pp("post_attention_layernorm")
@@ -2222,41 +2460,6 @@ impl IsqModel for TextModel {
 
         uvb_m.to_safetensors()
     }
-
-    fn imatrix_names(&self) -> candle_core::Result<Vec<Option<String>>> {
-        let mut names = Vec::new();
-        // lm_head
-        if !self.lm_head_is_tied {
-            names.push(None);
-        }
-        // per_layer_model_projection
-        if self.per_layer_model_projection.is_some() {
-            names.push(None);
-        }
-        for i in 0..self.layers.len() {
-            names.push(Some(format!("blk.{i}.attn_q.weight")));
-            names.push(Some(format!("blk.{i}.attn_k.weight")));
-            if self.layers[i].self_attn.v_proj.is_some() {
-                names.push(Some(format!("blk.{i}.attn_v.weight")));
-            }
-            names.push(Some(format!("blk.{i}.attn_output.weight")));
-            names.push(Some(format!("blk.{i}.ffn_gate.weight")));
-            names.push(Some(format!("blk.{i}.ffn_up.weight")));
-            names.push(Some(format!("blk.{i}.ffn_down.weight")));
-            if let Some(ref moe) = self.layers[i].moe_block {
-                for _ in 0..moe.num_isq_layers() {
-                    names.push(None);
-                }
-            }
-            if self.layers[i].per_layer_input_gate.is_some() {
-                names.push(None);
-            }
-            if self.layers[i].per_layer_projection.is_some() {
-                names.push(None);
-            }
-        }
-        Ok(names)
-    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2264,6 +2467,8 @@ impl IsqModel for TextModel {
 // ────────────────────────────────────────────────────────────────────────────
 
 impl crate::speculative::SpeculativeTargetMixin for TextModel {}
+
+impl crate::block_diffusion::BlockDiffusionMixin for TextModel {}
 
 impl MultimodalModel for TextModel {
     fn forward(
@@ -2280,9 +2485,6 @@ impl MultimodalModel for TextModel {
     }
     fn cache(&self) -> &EitherCache {
         &self.cache
-    }
-    fn cache_mut(&mut self) -> &mut EitherCache {
-        &mut self.cache
     }
     fn device(&self) -> &Device {
         &self.device

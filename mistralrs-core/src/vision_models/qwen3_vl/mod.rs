@@ -8,13 +8,12 @@ use std::{
 };
 
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
-use mistralrs_quant::{NonZeroOp, QuantMethod, ShardedVarBuilder};
+use mistralrs_quant::{NonZeroOp, ShardedVarBuilder};
 use text::Qwen3VLTextModel;
 use vision::Qwen3VLVisionModel;
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
-    device_map::DeviceMapper,
     layers::CausalMasker,
     layers_masker::{masked_fill, PastKvLenCache},
     paged_attention::{
@@ -731,20 +730,12 @@ impl Qwen3VLModel {
             self.vision_start_token_id,
             self.vision_end_token_id,
         )?;
-        let position_ids = if !matches!(attention_mask, AttentionMask::None) {
-            let full_len = position_ids.dim(2)?;
-            let trimmed_len = input_ids.dim(1)?;
-            position_ids.narrow(2, full_len - trimmed_len, trimmed_len)?
-        } else {
-            let mut position_ids = Tensor::new(
-                seqlen_offsets.iter().map(|x| *x as i64).collect::<Vec<_>>(),
-                input_ids.device(),
-            )?
-            .reshape((1, (), 1))?
-            .repeat((3, 1, 1))?;
-            position_ids = position_ids.broadcast_add(&mrope_position_deltas.unsqueeze(0)?)?;
-            position_ids
-        };
+        let position_ids = crate::vision_models::mrope_position_ids_for_input(
+            &position_ids,
+            &mrope_position_deltas,
+            input_ids,
+            seqlen_offsets,
+        )?;
 
         let out = self.text.forward_embeds(
             input_embeds,
@@ -774,6 +765,8 @@ pub(crate) struct Qwen3VLVisionSpecificArgs {
 }
 
 impl crate::speculative::SpeculativeTargetMixin for Qwen3VLModel {}
+
+impl crate::block_diffusion::BlockDiffusionMixin for Qwen3VLModel {}
 
 impl MultimodalModel for Qwen3VLModel {
     fn forward(
@@ -827,9 +820,6 @@ impl MultimodalModel for Qwen3VLModel {
     fn cache(&self) -> &EitherCache {
         &self.text.cache
     }
-    fn cache_mut(&mut self) -> &mut EitherCache {
-        &mut self.text.cache
-    }
     fn device(&self) -> &Device {
         &self.text.device
     }
@@ -869,14 +859,6 @@ impl MultimodalModel for Qwen3VLModel {
 }
 
 impl IsqModel for Qwen3VLModel {
-    fn get_layers(
-        &mut self,
-    ) -> (
-        Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
-        &dyn DeviceMapper,
-    ) {
-        self.text.get_layers()
-    }
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let mut tensors = self.text.residual_tensors();
         tensors.extend(self.vision.residual_tensors());
