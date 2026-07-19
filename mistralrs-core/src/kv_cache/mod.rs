@@ -1,6 +1,5 @@
 use crate::attention::AttentionMask;
-use std::sync::Arc;
-use parking_lot::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use candle_core::{Result, Tensor, D};
 
@@ -8,6 +7,7 @@ use candle_core::{Result, Tensor, D};
 use mistralrs_kvcache_compression::{compress_all_tokens, compress_token_at_pos, CompressedLayerCache};
 
 use crate::{
+    get_mut_arcmutex,
     pipeline::{CacheManagerMixin, MetadataMixin},
     sequence::Sequence,
 };
@@ -92,6 +92,30 @@ pub enum KvCacheSnapshot {
     Shared {
         owner: usize,
     },
+}
+
+pub(crate) fn cpu_kv_f16() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // only worth it where the native fp16 attention kernels exist; elsewhere f16 KV would
+        // push attention onto the scalar convert fallback and lose to plain f32
+        #[cfg(target_arch = "x86_64")]
+        let fast = std::arch::is_x86_feature_detected!("avx512f")
+            || (std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("f16c"));
+        #[cfg(target_arch = "aarch64")]
+        let fast = std::arch::is_aarch64_feature_detected!("fp16")
+            && std::arch::is_aarch64_feature_detected!("fhm");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let fast = false;
+        let on = fast && std::env::var("MISTRALRS_CPU_KV_F32").map_or(true, |v| v == "0");
+        if on {
+            tracing::info!("Using f16 KV cache on CPU (set MISTRALRS_CPU_KV_F32=1 for f32).");
+        }
+        on
+    })
 }
 
 impl KvCache {
@@ -349,6 +373,17 @@ impl KvCache {
             return Ok((out_k, out_v));
         }
 
+        // f16 KV on CPU halves attention memory traffic; kernels read it with native
+        // fp16 NEON and accumulate in f32. MISTRALRS_CPU_KV_F32=1 restores f32 storage.
+        let (k, v) = if k.device().is_cpu() && k.dtype() == candle_core::DType::F32 && cpu_kv_f16()
+        {
+            (
+                k.to_dtype(candle_core::DType::F16)?,
+                v.to_dtype(candle_core::DType::F16)?,
+            )
+        } else {
+            (k, v)
+        };
         let (out_k, out_v) = match self {
             Self::Normal { k: kc, v: vc } => {
                 kc.append(&k)?;
@@ -930,6 +965,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                     let template_cache_csl = old_k.current_seq_len;
                     let template_cache_msl = old_k.max_seq_len;
                     let template_cache_capsl = old_k.capacity_seq_len;
+                    let template_cache_wpos = old_k.write_pos;
 
                     caches.push(KvCache::Rotating {
                         k: RotatingCache {
@@ -938,6 +974,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
                             capacity_seq_len: template_cache_capsl,
+                            write_pos: template_cache_wpos,
                             last_append_result: None,
                         },
                         v: RotatingCache {
@@ -946,6 +983,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                             current_seq_len: template_cache_csl,
                             max_seq_len: template_cache_msl,
                             capacity_seq_len: template_cache_capsl,
+                            write_pos: template_cache_wpos,
                             last_append_result: None,
                         },
                     });
@@ -1088,6 +1126,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                                 current_seq_len: cache_k.current_seq_len,
                                 max_seq_len: cache_k.max_seq_len,
                                 capacity_seq_len: cache_k.capacity_seq_len,
+                                write_pos: cache_k.write_pos,
                                 last_append_result: None,
                             },
                             v: RotatingCache {
@@ -1096,6 +1135,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                                 current_seq_len: cache_v.current_seq_len,
                                 max_seq_len: cache_v.max_seq_len,
                                 capacity_seq_len: cache_v.capacity_seq_len,
+                                write_pos: cache_v.write_pos,
                                 last_append_result: None,
                             },
                         });
@@ -1149,6 +1189,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                             current_seq_len: 0,
                             max_seq_len: k.max_seq_len,
                             capacity_seq_len: k.capacity_seq_len,
+                            write_pos: 0,
                             last_append_result: None,
                         },
                         v: RotatingCache {
@@ -1157,6 +1198,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                             current_seq_len: 0,
                             max_seq_len: k.max_seq_len,
                             capacity_seq_len: k.capacity_seq_len,
+                            write_pos: 0,
                             last_append_result: None,
                         },
                     };
@@ -1282,26 +1324,26 @@ impl Cache {
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, LayerCaches> {
-        self.cache.lock()
+        get_mut_arcmutex!(self.cache)
     }
 
     pub(crate) fn draft_lock(&self) -> MutexGuard<'_, LayerCaches> {
-        self.draft_cache.lock()
+        get_mut_arcmutex!(self.draft_cache)
     }
 
     /// # Panics
     /// If there is no xlora cache
     pub(crate) fn xlora_lock(&self) -> MutexGuard<'_, LayerCaches> {
-        self.xlora_cache.as_ref().expect("No X-LoRA cache.").lock()
+        get_mut_arcmutex!(self.xlora_cache.as_ref().expect("No X-LoRA cache."))
     }
 
     /// # Panics
     /// If there is no xlora cache
     pub(crate) fn get_scalings_cache(&self) -> MutexGuard<'_, Option<Tensor>> {
-        self.scalings_cache
+        get_mut_arcmutex!(self
+            .scalings_cache
             .as_ref()
-            .expect("No X-LoRA scalings cache.")
-            .lock()
+            .expect("No X-LoRA scalings cache."))
     }
 
     pub(crate) fn is_xlora(&self) -> bool {
@@ -1640,8 +1682,9 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                         return;
                     }
                 }
-                if let Ok(state_indices) = Tensor::from_vec(indices, (seqs.len(),), &device) {
-                    hybrid_cache.set_state_indices(Some(state_indices));
+                if let Ok(state_indices) = Tensor::from_vec(indices.clone(), (seqs.len(),), &device)
+                {
+                    hybrid_cache.set_state_indices_with_host(Some(state_indices), Some(indices));
                 } else {
                     hybrid_cache.set_state_indices(None);
                 }
@@ -1732,9 +1775,8 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                     let v_chunks = v.chunk(num_seqs, 0).unwrap();
 
                     for (seq_idx, seq) in seqs.iter_mut().enumerate() {
-                        // chunk() returns non-contiguous views; all_data must be contiguous.
-                        let seq_k = k_chunks.get(seq_idx).unwrap().contiguous().unwrap();
-                        let seq_v = v_chunks.get(seq_idx).unwrap().contiguous().unwrap();
+                        let seq_k = k_chunks.get(seq_idx).unwrap().clone();
+                        let seq_v = v_chunks.get(seq_idx).unwrap().clone();
 
                         let seq_cache = if modify_draft_cache {
                             seq.normal_draft_cache()
@@ -1836,16 +1878,17 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             if !allocation_ok {
                 hybrid_cache.set_state_indices(None);
             } else {
-                let mut indices = Vec::with_capacity(seqs.len());
-                for seq in seqs.iter() {
-                    if let Some(idx) = seq.recurrent_state_idx() {
-                        #[allow(clippy::cast_possible_truncation)]
-                        indices.push(idx as u32);
-                    }
-                }
+                #[allow(clippy::cast_possible_truncation)]
+                let indices: Vec<u32> = seqs
+                    .iter()
+                    .filter_map(|seq| seq.recurrent_state_idx().map(|idx| idx as u32))
+                    .collect();
                 if indices.len() == seqs.len() {
-                    if let Ok(state_indices) = Tensor::from_vec(indices, (seqs.len(),), &device) {
-                        hybrid_cache.set_state_indices(Some(state_indices));
+                    if let Ok(state_indices) =
+                        Tensor::from_vec(indices.clone(), (seqs.len(),), &device)
+                    {
+                        hybrid_cache
+                            .set_state_indices_with_host(Some(state_indices), Some(indices));
                     } else {
                         hybrid_cache.set_state_indices(None);
                     }

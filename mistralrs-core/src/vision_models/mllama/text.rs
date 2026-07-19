@@ -178,10 +178,10 @@ impl MLlamaTextSelfAttention {
         };
 
         let positions = ctx
-            .rope_positions(q.device())?
+            .text_positions(q.device(), q.dim(2)?)?
             .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?
             .clone();
-        let (q, mut k) = self.rope.forward_positions(&q, &k, &positions)?;
+        let (q, mut k) = self.rope.forward(&q, &k, &positions)?;
 
         (k, v) = kv_cache.append(&k, &v)?;
 
@@ -546,10 +546,13 @@ impl MLlamaTextModel {
                 mapper.set_nm_device(vb.pp("lm_head"), false),
             )?
         } else {
-            ReplicatedLayer::from_linear(candle_nn::Linear::new(
-                mapper.cast_nm_device(embed_tokens.embeddings(), false)?,
-                None,
-            ))?
+            ReplicatedLayer::from_linear(
+                candle_nn::Linear::new(
+                    mapper.cast_nm_device(embed_tokens.embeddings(), false)?,
+                    None,
+                ),
+                mapper.set_nm_device(vb.pp("lm_head"), false),
+            )?
         };
 
         let vb = vb.pp("model");
@@ -711,38 +714,6 @@ impl MLlamaTextModel {
 }
 
 impl IsqModel for MLlamaTextModel {
-    fn get_layers(
-        &mut self,
-    ) -> (
-        Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
-        &dyn DeviceMapper,
-    ) {
-        let mut tensors = Vec::new();
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            match layer {
-                MLlamaDecoderLayer::CrossAttn(_cross) => {
-                    // tensors.push((&mut cross.attn.q_proj, Some(i)));
-                    // tensors.push((&mut cross.attn.k_proj, Some(i)));
-                    // tensors.push((&mut cross.attn.v_proj, Some(i)));
-                    // tensors.push((&mut cross.attn.o_proj, Some(i)));
-                    // tensors.push((&mut cross.mlp.gate_proj, Some(i)));
-                    // tensors.push((&mut cross.mlp.up_proj, Some(i)));
-                    // tensors.push((&mut cross.mlp.down_proj, Some(i)));
-                }
-                MLlamaDecoderLayer::SelfAttn(self_attn) => {
-                    tensors.push((&mut self_attn.attn.q_proj, Some(i)));
-                    tensors.push((&mut self_attn.attn.k_proj, Some(i)));
-                    tensors.push((&mut self_attn.attn.v_proj, Some(i)));
-                    tensors.push((&mut self_attn.attn.o_proj, Some(i)));
-                    tensors.push((&mut self_attn.mlp.gate_proj, Some(i)));
-                    tensors.push((&mut self_attn.mlp.up_proj, Some(i)));
-                    tensors.push((&mut self_attn.mlp.down_proj, Some(i)));
-                }
-            }
-        }
-        (tensors, &*self.mapper)
-    }
-
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
 

@@ -2,8 +2,7 @@
 
 use crate::layers_masker::CausalMaskConfig;
 use std::collections::HashMap;
-use std::sync::Arc;
-use parking_lot::Mutex;
+use std::sync::{Arc, Mutex};
 
 use candle_core::{DType, Module, Result, Tensor};
 use mistralrs_quant::{QuantMethod, ShardedVarBuilder};
@@ -102,7 +101,7 @@ impl EncoderAttention {
             (q, k, v)
         };
 
-        let (q, k) = self.rotary_emb.forward_positions(&q, &k, positions)?;
+        let (q, k) = self.rotary_emb.forward(&q, &k, positions)?;
 
         let (k, v) = kv_cache.append(&k, &v)?;
 
@@ -320,7 +319,7 @@ impl VoxtralEncoder {
 
         let seq_len = xs.dim(1)?;
 
-        let mut cache = self.cache.lock();
+        let mut cache = self.cache.lock().expect("Encoder cache lock poisoned");
 
         // Create causal mask with sliding window for the encoder
         let positions = Tensor::from_vec(vec![0u32; b_sz], b_sz, xs.device())?;
@@ -346,7 +345,7 @@ impl VoxtralEncoder {
     /// Reset the encoder KV cache (call between different audio inputs).
     pub fn reset_cache(&self) {
         let fresh = NormalCache::new_sliding(self.n_layers, 1_000_000, self.sliding_window);
-        let inner = fresh.lock().clone();
-        *self.cache.lock() = inner;
+        let inner = fresh.lock().expect("New cache lock poisoned").clone();
+        *self.cache.lock().expect("Encoder cache lock poisoned") = inner;
     }
 }

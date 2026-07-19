@@ -16,24 +16,32 @@ use super::{AfqBits, AfqGroupSize};
 #[cfg(feature = "cuda")]
 use crate::utils::get_cuda_device;
 
+pub(crate) fn can_quantize(w: &Tensor, group_size: AfqGroupSize) -> Result<bool> {
+    if w.rank() < 2 {
+        return Ok(false);
+    }
+    Ok(w.dim(D::Minus1)?.is_multiple_of(group_size as usize))
+}
+
 /// Returns (w_q, scales, biases)
 pub(crate) fn afq_quantize_op(
     w: &Tensor,
     group_size: AfqGroupSize,
     bits: AfqBits,
 ) -> Result<(Tensor, Tensor, Tensor)> {
-    let group_size = group_size as usize;
-    let bits = bits as usize;
-
     if w.rank() < 2 {
         candle_core::bail!("AFQ quantize expects weight matrix of at least rank 2");
     }
-    if w.dim(D::Minus1)? % group_size != 0 {
+    if !can_quantize(w, group_size)? {
+        let group_size = group_size as usize;
         candle_core::bail!(
             "Last dim of weight matrix ({:?}) must be divisible by group size {group_size}.",
             w.dims()
         );
     }
+
+    let group_size = group_size as usize;
+    let bits = bits as usize;
 
     #[cfg(feature = "metal")]
     {
@@ -908,6 +916,79 @@ pub fn afq_gather_qmm_rhs_sorted_gate_up(
     )))
 }
 
+#[cfg(test)]
+mod cpu_tests {
+    use candle_core::{DType, Device, Result, Tensor, D};
+
+    use crate::{afq::ops::afq_dequantize_op, AfqBits, AfqGroupSize};
+
+    use super::afq_quantize_op;
+
+    fn run_afq_cpu_roundtrip(bits: AfqBits) -> Result<f32> {
+        let device = Device::Cpu;
+        let group_size = AfqGroupSize::Low;
+        let values = (0..(32 * 64))
+            .map(|i| {
+                let x = i as f32;
+                (x * 0.013).sin() + (x * 0.017).cos() * 0.5
+            })
+            .collect::<Vec<_>>();
+        let xs = Tensor::from_vec(values, (32, 64), &device)?;
+        let (w_q, scales, biases) = afq_quantize_op(&xs, group_size, bits)?;
+        assert!(w_q.device().is_cpu());
+        assert!(scales.device().is_cpu());
+        assert!(biases.device().is_cpu());
+
+        let ys = afq_dequantize_op(&w_q, &scales, &biases, group_size, bits)?;
+        assert!(ys.device().is_cpu());
+
+        let rmse = (xs - ys)?
+            .sqr()?
+            .mean(D::Minus1)?
+            .sqrt()?
+            .mean_all()?
+            .to_dtype(DType::F32)?
+            .to_scalar::<f32>()?;
+
+        Ok(rmse)
+    }
+
+    #[test]
+    fn test_afq_cpu_eight() -> Result<()> {
+        let rmse = run_afq_cpu_roundtrip(AfqBits::Eight)?;
+        assert!(rmse < 0.005, "{rmse}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_afq_cpu_six() -> Result<()> {
+        let rmse = run_afq_cpu_roundtrip(AfqBits::Six)?;
+        assert!(rmse < 0.02, "{rmse}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_afq_cpu_four() -> Result<()> {
+        let rmse = run_afq_cpu_roundtrip(AfqBits::Four)?;
+        assert!(rmse < 0.09, "{rmse}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_afq_cpu_three() -> Result<()> {
+        let rmse = run_afq_cpu_roundtrip(AfqBits::Three)?;
+        assert!(rmse < 0.17, "{rmse}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_afq_cpu_two() -> Result<()> {
+        let rmse = run_afq_cpu_roundtrip(AfqBits::Two)?;
+        assert!(rmse < 0.40, "{rmse}");
+        Ok(())
+    }
+}
+
 #[cfg(feature = "metal")]
 #[cfg(test)]
 mod metal_tests {
@@ -1047,22 +1128,17 @@ mod metal_tests {
             let t = Tensor::from_vec(data.clone(), (n,), &device)?;
             let perm = metal_arg_sort_u32_1d(&t)?;
             let p = perm.to_vec1::<u32>()?;
-            for i in 0..n {
+            for (i, v) in p.iter().enumerate() {
                 assert_eq!(
-                    p[i],
+                    *v,
                     (n - 1 - i) as u32,
-                    "n={n} idx={i}: perm[{i}]={} expected {}",
-                    p[i],
+                    "n={n} idx={i}: perm[{i}]={v} expected {}",
                     n - 1 - i
                 );
             }
             let sorted_keys = t.gather(&perm, 0)?.to_vec1::<u32>()?;
-            for i in 0..n {
-                assert_eq!(
-                    sorted_keys[i], i as u32,
-                    "n={n} sorted[{i}]={} expected {i}",
-                    sorted_keys[i]
-                );
+            for (i, v) in sorted_keys.iter().enumerate() {
+                assert_eq!(*v, i as u32, "n={n} sorted[{i}]={v} expected {i}");
             }
         }
         Ok(())

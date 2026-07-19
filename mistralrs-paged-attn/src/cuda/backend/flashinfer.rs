@@ -1,13 +1,11 @@
 use crate::cuda::backend::slice_ptr;
 use crate::cuda::ffi::{
-    flashinfer_decode as ffi_flashinfer_decode, flashinfer_prefill as ffi_flashinfer_prefill,
+    flashinfer_decode as ffi_flashinfer_decode,
     gather_kv_cache_flashinfer as ffi_gather_kv_cache_flashinfer,
     reshape_and_cache_flashinfer as ffi_reshape_and_cache_flashinfer,
 };
 use candle_core::backend::BackendStorage;
 use candle_core::{DType, IndexOp, Result, Storage, Tensor};
-
-const FLASHINFER_PREFILL_SUPPORTED_HEAD_SIZES: &[usize] = &[64, 128, 256];
 
 fn dtype_code(dtype: DType, op: &str) -> Result<u32> {
     match dtype {
@@ -170,6 +168,12 @@ pub fn reshape_and_cache_flashinfer(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub struct FlashInferDecodeScratch<'a> {
+    pub tmp_v: &'a Tensor,
+    pub tmp_s: &'a Tensor,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn flashinfer_decode(
     query: &Tensor,
@@ -186,7 +190,7 @@ pub fn flashinfer_decode(
     sm_scale: f32,
     window_left: Option<usize>,
     logits_soft_cap: Option<f32>,
-    use_tensor_cores: bool,
+    scratch: Option<FlashInferDecodeScratch<'_>>,
 ) -> Result<Tensor> {
     let dtype = query.dtype();
     if key_cache.dtype() != dtype || value_cache.dtype() != dtype {
@@ -337,7 +341,22 @@ pub fn flashinfer_decode(
     let (mask_ptr, _mask_guard) = slice_ptr(mask_s.as_cuda_slice::<u8>()?, mask_l.start_offset());
 
     let split_kv = padded_batch_size > batch_size;
-    let tmp_v = if split_kv {
+    if let Some(scratch) = scratch {
+        if scratch.tmp_v.dtype() != dtype || scratch.tmp_s.dtype() != DType::F32 {
+            candle_core::bail!("flashinfer_decode scratch dtypes are invalid");
+        }
+        let (tmp_rows, tmp_heads, tmp_head_size) = scratch.tmp_v.dims3()?;
+        let (tmp_s_rows, tmp_s_heads) = scratch.tmp_s.dims2()?;
+        if tmp_rows < padded_batch_size
+            || tmp_heads < num_qo_heads
+            || tmp_head_size < head_size
+            || tmp_s_rows < padded_batch_size
+            || tmp_s_heads < num_qo_heads
+        {
+            candle_core::bail!("flashinfer_decode scratch shapes are invalid");
+        }
+    }
+    let owned_tmp_v = if split_kv && scratch.is_none() {
         Some(unsafe {
             Tensor::empty(
                 (padded_batch_size, num_qo_heads, head_size),
@@ -348,7 +367,7 @@ pub fn flashinfer_decode(
     } else {
         None
     };
-    let tmp_s = if split_kv {
+    let owned_tmp_s = if split_kv && scratch.is_none() {
         Some(unsafe {
             Tensor::empty(
                 (padded_batch_size, num_qo_heads),
@@ -359,8 +378,24 @@ pub fn flashinfer_decode(
     } else {
         None
     };
-    let tmp_v_storage = tmp_v.as_ref().map(|tensor| tensor.storage_and_layout());
-    let tmp_s_storage = tmp_s.as_ref().map(|tensor| tensor.storage_and_layout());
+    let tmp_v = if split_kv {
+        scratch
+            .as_ref()
+            .map(|scratch| scratch.tmp_v)
+            .or(owned_tmp_v.as_ref())
+    } else {
+        None
+    };
+    let tmp_s = if split_kv {
+        scratch
+            .as_ref()
+            .map(|scratch| scratch.tmp_s)
+            .or(owned_tmp_s.as_ref())
+    } else {
+        None
+    };
+    let tmp_v_storage = tmp_v.map(|tensor| tensor.storage_and_layout());
+    let tmp_s_storage = tmp_s.map(|tensor| tensor.storage_and_layout());
     let (tmp_v_ptr, _tmp_v_guard) = if let Some((tmp_v_s, tmp_v_l)) = tmp_v_storage.as_ref() {
         let tmp_v_s = match &**tmp_v_s {
             Storage::Cuda(s) => s,
@@ -402,7 +437,7 @@ pub fn flashinfer_decode(
         (0, None)
     };
 
-    unsafe {
+    let status = unsafe {
         ffi_flashinfer_decode(
             q_ptr as *const core::ffi::c_void,
             kc_ptr as *const core::ffi::c_void,
@@ -430,237 +465,11 @@ pub fn flashinfer_decode(
             window_left.map_or(-1, |w| w as i32),
             logits_soft_cap.unwrap_or(0.0),
             dtype_code(dtype, "flashinfer_decode")?,
-            use_tensor_cores,
-            q_s.device().cuda_stream().cu_stream(),
-        );
-    }
-
-    Ok(out.clone())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn flashinfer_prefill(
-    query: &Tensor,
-    key_cache: &Tensor,
-    value_cache: &Tensor,
-    paged_kv_indptr: &Tensor,
-    paged_kv_indices: &Tensor,
-    paged_kv_last_page_len: &Tensor,
-    q_indptr: &Tensor,
-    request_indices: &Tensor,
-    qo_tile_indices: &Tensor,
-    kv_tile_indices: &Tensor,
-    o_indptr: &Tensor,
-    kv_chunk_size: &Tensor,
-    block_valid_mask: &Tensor,
-    batch_size: usize,
-    sm_scale: f32,
-    window_left: Option<usize>,
-    logits_soft_cap: Option<f32>,
-) -> Result<Tensor> {
-    let dtype = query.dtype();
-    if dtype == DType::F32 {
-        candle_core::bail!("flashinfer_prefill only supports f16/bf16 query tensors");
-    }
-    if key_cache.dtype() != dtype || value_cache.dtype() != dtype {
-        candle_core::bail!("flashinfer_prefill expects query/cache dtypes to match");
-    }
-    for (name, tensor) in [
-        ("paged_kv_indptr", paged_kv_indptr),
-        ("paged_kv_indices", paged_kv_indices),
-        ("paged_kv_last_page_len", paged_kv_last_page_len),
-        ("q_indptr", q_indptr),
-        ("request_indices", request_indices),
-        ("qo_tile_indices", qo_tile_indices),
-        ("kv_tile_indices", kv_tile_indices),
-        ("o_indptr", o_indptr),
-        ("kv_chunk_size", kv_chunk_size),
-    ] {
-        if tensor.dtype() != DType::I32 {
-            candle_core::bail!("flashinfer_prefill expects {name} to be i32");
-        }
-    }
-    if block_valid_mask.dtype() != DType::U8 {
-        candle_core::bail!("flashinfer_prefill expects block_valid_mask to be u8");
-    }
-
-    let (total_q, num_qo_heads, head_size) = query.dims3()?;
-    if !FLASHINFER_PREFILL_SUPPORTED_HEAD_SIZES.contains(&head_size) {
-        candle_core::bail!("flashinfer_prefill received unsupported head_size {head_size}");
-    }
-    let (_, num_kv_heads, page_size, cache_head_size) = key_cache.dims4()?;
-    if value_cache.dims4()? != key_cache.dims4()? || cache_head_size != head_size {
-        candle_core::bail!(
-            "flashinfer_prefill cache shape {:?}/{:?} incompatible with query {:?}",
-            key_cache.shape(),
-            value_cache.shape(),
-            query.shape()
-        );
-    }
-    let padded_batch_size = request_indices.dims1()?;
-    if paged_kv_indptr.dims1()? != batch_size + 1
-        || paged_kv_last_page_len.dims1()? != batch_size
-        || q_indptr.dims1()? != batch_size + 1
-        || qo_tile_indices.dims1()? != padded_batch_size
-        || kv_tile_indices.dims1()? != padded_batch_size
-        || o_indptr.dims1()? != batch_size + 1
-        || kv_chunk_size.dims1()? != 1
-        || block_valid_mask.dims1()? != padded_batch_size
-    {
-        candle_core::bail!("flashinfer_prefill metadata shapes are invalid");
-    }
-
-    let out = unsafe { Tensor::empty((total_q, num_qo_heads, head_size), dtype, query.device())? };
-
-    let (q_s, q_l) = query.storage_and_layout();
-    let (kc_s, kc_l) = key_cache.storage_and_layout();
-    let (vc_s, vc_l) = value_cache.storage_and_layout();
-    let (indptr_s, indptr_l) = paged_kv_indptr.storage_and_layout();
-    let (indices_s, indices_l) = paged_kv_indices.storage_and_layout();
-    let (last_s, last_l) = paged_kv_last_page_len.storage_and_layout();
-    let (q_indptr_s, q_indptr_l) = q_indptr.storage_and_layout();
-    let (request_s, request_l) = request_indices.storage_and_layout();
-    let (qo_tile_s, qo_tile_l) = qo_tile_indices.storage_and_layout();
-    let (kv_tile_s, kv_tile_l) = kv_tile_indices.storage_and_layout();
-    let (o_indptr_s, o_indptr_l) = o_indptr.storage_and_layout();
-    let (chunk_s, chunk_l) = kv_chunk_size.storage_and_layout();
-    let (mask_s, mask_l) = block_valid_mask.storage_and_layout();
-    let (out_s, out_l) = out.storage_and_layout();
-
-    let q_s = match &*q_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("query must be a cuda tensor"),
-    };
-    let kc_s = match &*kc_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("key_cache must be a cuda tensor"),
-    };
-    let vc_s = match &*vc_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("value_cache must be a cuda tensor"),
-    };
-    let indptr_s = match &*indptr_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("paged_kv_indptr must be a cuda tensor"),
-    };
-    let indices_s = match &*indices_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("paged_kv_indices must be a cuda tensor"),
-    };
-    let last_s = match &*last_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("paged_kv_last_page_len must be a cuda tensor"),
-    };
-    let q_indptr_s = match &*q_indptr_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("q_indptr must be a cuda tensor"),
-    };
-    let request_s = match &*request_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("request_indices must be a cuda tensor"),
-    };
-    let qo_tile_s = match &*qo_tile_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("qo_tile_indices must be a cuda tensor"),
-    };
-    let kv_tile_s = match &*kv_tile_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("kv_tile_indices must be a cuda tensor"),
-    };
-    let o_indptr_s = match &*o_indptr_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("o_indptr must be a cuda tensor"),
-    };
-    let chunk_s = match &*chunk_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("kv_chunk_size must be a cuda tensor"),
-    };
-    let mask_s = match &*mask_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("block_valid_mask must be a cuda tensor"),
-    };
-    let out_s = match &*out_s {
-        Storage::Cuda(s) => s,
-        _ => candle_core::bail!("out must be a cuda tensor"),
-    };
-
-    let (q_ptr, _q_guard) = match dtype {
-        DType::F16 => slice_ptr(q_s.as_cuda_slice::<half::f16>()?, q_l.start_offset()),
-        DType::BF16 => slice_ptr(q_s.as_cuda_slice::<half::bf16>()?, q_l.start_offset()),
-        _ => unreachable!(),
-    };
-    let (kc_ptr, _kc_guard) = match dtype {
-        DType::F16 => slice_ptr(kc_s.as_cuda_slice::<half::f16>()?, kc_l.start_offset()),
-        DType::BF16 => slice_ptr(kc_s.as_cuda_slice::<half::bf16>()?, kc_l.start_offset()),
-        _ => unreachable!(),
-    };
-    let (vc_ptr, _vc_guard) = match dtype {
-        DType::F16 => slice_ptr(vc_s.as_cuda_slice::<half::f16>()?, vc_l.start_offset()),
-        DType::BF16 => slice_ptr(vc_s.as_cuda_slice::<half::bf16>()?, vc_l.start_offset()),
-        _ => unreachable!(),
-    };
-    let (out_ptr, _out_guard) = match dtype {
-        DType::F16 => slice_ptr(out_s.as_cuda_slice::<half::f16>()?, out_l.start_offset()),
-        DType::BF16 => slice_ptr(out_s.as_cuda_slice::<half::bf16>()?, out_l.start_offset()),
-        _ => unreachable!(),
-    };
-    let (indptr_ptr, _indptr_guard) =
-        slice_ptr(indptr_s.as_cuda_slice::<i32>()?, indptr_l.start_offset());
-    let (indices_ptr, _indices_guard) =
-        slice_ptr(indices_s.as_cuda_slice::<i32>()?, indices_l.start_offset());
-    let (last_ptr, _last_guard) = slice_ptr(last_s.as_cuda_slice::<i32>()?, last_l.start_offset());
-    let (q_indptr_ptr, _q_indptr_guard) = slice_ptr(
-        q_indptr_s.as_cuda_slice::<i32>()?,
-        q_indptr_l.start_offset(),
-    );
-    let (request_ptr, _request_guard) =
-        slice_ptr(request_s.as_cuda_slice::<i32>()?, request_l.start_offset());
-    let (qo_tile_ptr, _qo_tile_guard) =
-        slice_ptr(qo_tile_s.as_cuda_slice::<i32>()?, qo_tile_l.start_offset());
-    let (kv_tile_ptr, _kv_tile_guard) =
-        slice_ptr(kv_tile_s.as_cuda_slice::<i32>()?, kv_tile_l.start_offset());
-    let (o_indptr_ptr, _o_indptr_guard) = slice_ptr(
-        o_indptr_s.as_cuda_slice::<i32>()?,
-        o_indptr_l.start_offset(),
-    );
-    let (chunk_ptr, _chunk_guard) =
-        slice_ptr(chunk_s.as_cuda_slice::<i32>()?, chunk_l.start_offset());
-    let (mask_ptr, _mask_guard) = slice_ptr(mask_s.as_cuda_slice::<u8>()?, mask_l.start_offset());
-
-    let status = unsafe {
-        ffi_flashinfer_prefill(
-            q_ptr as *const core::ffi::c_void,
-            kc_ptr as *const core::ffi::c_void,
-            vc_ptr as *const core::ffi::c_void,
-            indptr_ptr as *const i32,
-            indices_ptr as *const i32,
-            last_ptr as *const i32,
-            q_indptr_ptr as *const i32,
-            request_ptr as *const i32,
-            qo_tile_ptr as *const i32,
-            kv_tile_ptr as *const i32,
-            o_indptr_ptr as *const i32,
-            chunk_ptr as *const i32,
-            mask_ptr as *const u8,
-            out_ptr as *const core::ffi::c_void,
-            batch_size as i32,
-            padded_batch_size as i32,
-            total_q as i32,
-            num_qo_heads as i32,
-            num_kv_heads as i32,
-            head_size as i32,
-            page_size as i32,
-            q_l.stride()[0] as i32,
-            q_l.stride()[1] as i32,
-            sm_scale,
-            window_left.map_or(-1, |w| w as i32),
-            logits_soft_cap.unwrap_or(0.0),
-            dtype_code(dtype, "flashinfer_prefill")?,
             q_s.device().cuda_stream().cu_stream(),
         )
     };
     if status != 0 {
-        candle_core::bail!("flashinfer_prefill failed with status {status}");
+        candle_core::bail!("flashinfer_decode failed with status {status}");
     }
 
     Ok(out.clone())

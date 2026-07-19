@@ -15,7 +15,7 @@ use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionMask, SdpaParams},
     device_map::{DeviceMappedMask, DeviceMapper},
-    layers::{apply_rotary_positions_q, embedding, Activation, CausalMasker, Mlp, RmsNorm, Sdpa},
+    layers::{apply_rotary_q, embedding, Activation, CausalMasker, Mlp, RmsNorm, Sdpa},
     moe::{MoEExperts, MoEExpertsConfig},
     ops::TopKLastDimOp,
     paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
@@ -117,10 +117,10 @@ impl RotaryEmbedding {
     }
 
     fn apply_rotary_emb_positions(&self, xs: &Tensor, positions: &Tensor) -> Result<Tensor> {
-        apply_rotary_positions_q(xs, &self.cos, &self.sin, positions, false)
+        apply_rotary_q(xs, &self.cos, &self.sin, positions, false)
     }
 
-    fn forward_qk_norm_positions(
+    fn forward_qk_norm(
         &self,
         q: &Tensor,
         k: &Tensor,
@@ -128,7 +128,7 @@ impl RotaryEmbedding {
         k_norm: &RmsNorm,
         positions: &Tensor,
     ) -> Result<(Tensor, Tensor)> {
-        crate::layers::qk_rms_norm_rope_positions(
+        crate::layers::qk_rms_norm_rope(
             q,
             k,
             q_norm.weight(),
@@ -289,12 +289,12 @@ impl Attention {
 
         {
             let positions = ctx
-                .rope_positions(q.device())?
+                .text_positions(q.device(), q.dim(2)?)?
                 .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?;
             if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
                 (q, k) = self
                     .rotary_emb
-                    .forward_qk_norm_positions(&q, &k, q_norm, k_norm, positions)?;
+                    .forward_qk_norm(&q, &k, q_norm, k_norm, positions)?;
             } else {
                 q = self.rotary_emb.apply_rotary_emb_positions(&q, positions)?;
                 k = self.rotary_emb.apply_rotary_emb_positions(&k, positions)?;
@@ -566,16 +566,6 @@ impl Moe {
 
         Ok(y)
     }
-
-    fn get_isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
-        let mut layers = self.experts.get_isq_layers();
-        if let Some(ref mut shared) = self.shared_experts {
-            layers.push(&mut shared.gate);
-            layers.push(&mut shared.up);
-            layers.push(&mut shared.down);
-        }
-        layers
-    }
 }
 
 enum MoeOrMlp {
@@ -726,13 +716,16 @@ impl Glm4Moe {
                 mapper.set_nm_device(vb.pp("lm_head"), normal_loading_metadata.loading_isq),
             )?
         } else {
-            ReplicatedLayer::from_linear(candle_nn::Linear::new(
-                mapper.cast_nm_device(
-                    embed_tokens.embeddings(),
-                    normal_loading_metadata.loading_isq,
-                )?,
-                None,
-            ))?
+            ReplicatedLayer::from_linear(
+                candle_nn::Linear::new(
+                    mapper.cast_nm_device(
+                        embed_tokens.embeddings(),
+                        normal_loading_metadata.loading_isq,
+                    )?,
+                    None,
+                ),
+                mapper.set_nm_device(vb.pp("lm_head"), normal_loading_metadata.loading_isq),
+            )?
         };
         let norm = RmsNorm::new(
             cfg.hidden_size,
@@ -850,60 +843,6 @@ impl Glm4Moe {
 }
 
 impl IsqModel for Glm4Moe {
-    fn get_layers(
-        &mut self,
-    ) -> (
-        Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
-        &dyn DeviceMapper,
-    ) {
-        let mut tensors = Vec::new();
-        tensors.push((&mut self.lm_head, None));
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            tensors.push((&mut layer.attn.q_proj, Some(i)));
-            tensors.push((&mut layer.attn.k_proj, Some(i)));
-            tensors.push((&mut layer.attn.v_proj, Some(i)));
-            tensors.push((&mut layer.attn.o_proj, Some(i)));
-            match &mut layer.moe_or_mlp {
-                MoeOrMlp::Mlp(mlp) => {
-                    tensors.push((&mut mlp.gate, Some(i)));
-                    tensors.push((&mut mlp.up, Some(i)));
-                    tensors.push((&mut mlp.down, Some(i)));
-                }
-                MoeOrMlp::Moe(moe) => {
-                    for layer in moe.get_isq_layers() {
-                        tensors.push((layer, Some(i)));
-                    }
-                }
-            }
-        }
-        (tensors, &*self.mapper)
-    }
-
-    fn get_layers_moe_experts_only(
-        &mut self,
-    ) -> (
-        Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
-        &dyn DeviceMapper,
-    ) {
-        let mut tensors = Vec::new();
-        tensors.push((&mut self.lm_head, None));
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            match &mut layer.moe_or_mlp {
-                MoeOrMlp::Mlp(mlp) => {
-                    tensors.push((&mut mlp.gate, Some(i)));
-                    tensors.push((&mut mlp.up, Some(i)));
-                    tensors.push((&mut mlp.down, Some(i)));
-                }
-                MoeOrMlp::Moe(moe) => {
-                    for layer in moe.get_isq_layers() {
-                        tensors.push((layer, Some(i)));
-                    }
-                }
-            }
-        }
-        (tensors, &*self.mapper)
-    }
-
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
 
@@ -1013,9 +952,6 @@ impl NormalModel for Glm4Moe {
     }
     fn cache(&self) -> &EitherCache {
         &self.cache
-    }
-    fn cache_mut(&mut self) -> &mut EitherCache {
-        &mut self.cache
     }
     fn device(&self) -> &Device {
         &self.device
