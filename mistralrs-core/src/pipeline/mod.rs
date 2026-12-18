@@ -10,6 +10,8 @@ mod gguf;
 pub(crate) mod hf;
 mod inputs_processor;
 mod isq;
+mod isq_flow;
+pub use isq_flow::CalibrationStatus;
 pub(crate) mod llg;
 mod loaders;
 mod macros;
@@ -17,6 +19,7 @@ mod multimodal;
 mod normal;
 mod paths;
 mod processing;
+mod prompt_chunks;
 mod response;
 pub(crate) mod sampling;
 mod speech;
@@ -40,20 +43,21 @@ use image::DynamicImage;
 pub use inputs_processor::InputProcessorOutput;
 pub(crate) use isq::IsqModelLoader;
 pub use isq::{
-    expand_isq_value, parse_isq_value, parse_uqff_shard, resolve_uqff_shorthand, IsqModel,
-    IsqOrganization, UQFF_MULTI_FILE_DELIMITER,
+    expand_isq_value, expand_uqff_shards, parse_isq_value, parse_uqff_shard,
+    resolve_uqff_shorthand, IsqModel, IsqOrganization, UqffWriteConfig, UQFF_MULTI_FILE_DELIMITER,
 };
 use llguidance::toktrie::TokEnv;
 pub use loaders::{
     AdapterKind, AutoDeviceMapParams, AutoEmbeddingLoader, AutoMultimodalLoader, AutoNormalLoader,
-    DeepSeekV2Loader, DeepSeekV3Loader, DeviceMappedModelLoader, DiffusionLoaderType,
-    DiffusionModel, DiffusionModelLoader, EmbeddingGemmaLoader, EmbeddingLoaderType,
-    EmbeddingModel, EmbeddingModelLoader, EmbeddingModelPaths, EmbeddingModule,
-    EmbeddingModulePaths, EmbeddingModuleType, FluxLoader, GLM4Loader, GLM4MoeLiteLoader,
-    GLM4MoeLoader, Gemma2Loader, Gemma3Loader, Gemma3nLoader, Gemma4Loader, GemmaLoader,
-    GptOssLoader, GraniteMoeHybridLoader, Idefics2Loader, Idefics3Loader, LLaVALoader,
-    LLaVANextLoader, LlamaLoader, Loader, LocalModelPaths, MiniCpmOLoader, Mistral3Loader,
-    MistralLoader, MixtralLoader, ModelKind, ModelPaths, MultimodalLoaderType, MultimodalModel,
+    DeepSeekV2Loader, DeepSeekV3Loader, DeviceMappedModelLoader, DiffusionGemmaLoader,
+    DiffusionLoaderType, DiffusionModel, DiffusionModelLoader, EmbeddingGemmaLoader,
+    EmbeddingLoaderType, EmbeddingModel, EmbeddingModelLoader, EmbeddingModelPaths,
+    EmbeddingModule, EmbeddingModulePaths, EmbeddingModuleType, FluxLoader, GLM4Loader,
+    GLM4MoeLiteLoader, GLM4MoeLoader, Gemma2Loader, Gemma3Loader, Gemma3nLoader, Gemma4Loader,
+    GemmaLoader, GptOssLoader, GraniteMoeHybridLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader,
+    Idefics2Loader, Idefics3Loader, LLaVALoader, LLaVANextLoader, Lfm2Loader, Lfm2VlLoader,
+    LlamaLoader, Loader, LocalModelPaths, MiniCpmOLoader, Mistral3Loader, MistralLoader,
+    MixtralLoader, ModelKind, ModelPaths, MultimodalLoaderType, MultimodalModel,
     MultimodalModelLoader, NormalLoaderType, NormalLoadingMetadata, NormalModel, NormalModelLoader,
     Phi2Loader, Phi3Loader, Phi3VLoader, Phi3_5MoELoader, Phi4MMLoader, PrettyName,
     QuantizationKind, Qwen2Loader, Qwen2VLLoader, Qwen2_5VLLoader, Qwen3EmbeddingLoader,
@@ -103,13 +107,16 @@ use std::fmt::Debug;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use parking_lot::Mutex as ParkingLotMutex;
+
 use tokenizers::Tokenizer;
 
 use anyhow::Result;
 use candle_core::{DType, Device, DeviceLocation, IndexOp, Tensor, Var};
 
+use crate::paged_attention::block_hash::{compute_block_hashes, MultimodalAttentionPolicy};
 use crate::sequence::Sequence;
+
+use prompt_chunks::build_prompt_chunk_plan;
 
 pub use self::inputs_processor::{
     text_models_inputs_processor, InputsProcessor, InputsProcessorType,
@@ -183,6 +190,13 @@ impl<'a> ForwardCache<'a> {
         }
     }
 
+    pub(crate) fn is_final_prompt_chunk(&self) -> bool {
+        match self {
+            Self::Paged { metadata, .. } => metadata.is_final_prompt_chunk,
+            Self::Normal(_) | Self::None => true,
+        }
+    }
+
     pub(crate) fn is_first_prompt_chunk(&self) -> bool {
         match self {
             Self::Paged { metadata, .. } => metadata.is_first_prompt_chunk,
@@ -210,6 +224,45 @@ pub(crate) enum ForwardMaskCache<'a> {
     Paged(&'a [usize]),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecurrentBatchKind {
+    Prefill,
+    Decode,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RecurrentMetadata {
+    batch_kind: RecurrentBatchKind,
+    state_indices: Tensor,
+    state_indices_host: Option<Vec<u32>>,
+}
+
+impl RecurrentMetadata {
+    pub(crate) fn new(
+        batch_kind: RecurrentBatchKind,
+        state_indices: Tensor,
+        state_indices_host: Option<Vec<u32>>,
+    ) -> Self {
+        Self {
+            batch_kind,
+            state_indices,
+            state_indices_host,
+        }
+    }
+
+    pub(crate) fn batch_kind(&self) -> RecurrentBatchKind {
+        self.batch_kind
+    }
+
+    pub(crate) fn state_indices(&self) -> &Tensor {
+        &self.state_indices
+    }
+
+    pub(crate) fn state_indices_host(&self) -> Option<&[u32]> {
+        self.state_indices_host.as_deref()
+    }
+}
+
 impl PastKvLenCache for ForwardMaskCache<'_> {
     fn get_past_kv_len(&self) -> candle_core::Result<usize> {
         match self {
@@ -226,10 +279,13 @@ impl PastKvLenCache for ForwardMaskCache<'_> {
 pub(crate) struct ModelForwardContext<'a> {
     cache: ForwardCache<'a>,
     positions: ForwardPositions<'a>,
-    rope_positions: DeviceTensorMap,
+    rope_positions: HashMap<(DeviceLocation, usize), Tensor>,
     context_lens: &'a [(usize, usize)],
     position_ids: &'a [usize],
     flash_params: &'a FlashParams,
+    recurrent_metadata: Option<RecurrentMetadata>,
+    recurrent_batch_kind: Option<RecurrentBatchKind>,
+    requires_full_prefill_queries: bool,
 }
 
 #[allow(dead_code)]
@@ -248,6 +304,9 @@ impl<'a> ModelForwardContext<'a> {
             context_lens,
             position_ids,
             flash_params,
+            recurrent_metadata: None,
+            recurrent_batch_kind: None,
+            requires_full_prefill_queries: false,
         }
     }
 
@@ -265,7 +324,37 @@ impl<'a> ModelForwardContext<'a> {
             context_lens,
             position_ids,
             flash_params,
+            recurrent_metadata: None,
+            recurrent_batch_kind: None,
+            requires_full_prefill_queries: false,
         }
+    }
+
+    pub(crate) fn with_recurrent_batch_kind(
+        mut self,
+        recurrent_batch_kind: RecurrentBatchKind,
+    ) -> Self {
+        self.recurrent_batch_kind = Some(recurrent_batch_kind);
+        self
+    }
+
+    pub(crate) fn with_recurrent_metadata(
+        mut self,
+        recurrent_metadata: Option<RecurrentMetadata>,
+    ) -> Self {
+        if let Some(metadata) = recurrent_metadata.as_ref() {
+            self.recurrent_batch_kind = Some(metadata.batch_kind());
+        }
+        self.recurrent_metadata = recurrent_metadata;
+        self
+    }
+
+    pub(crate) fn require_full_prefill_queries(&mut self) {
+        self.requires_full_prefill_queries = true;
+    }
+
+    pub(crate) fn requires_full_prefill_queries(&self) -> bool {
+        self.requires_full_prefill_queries
     }
 
     pub(crate) fn cache(&self) -> &ForwardCache<'a> {
@@ -307,6 +396,21 @@ impl<'a> ModelForwardContext<'a> {
         self.flash_params
     }
 
+    pub(crate) fn recurrent_metadata(&self) -> Option<&RecurrentMetadata> {
+        self.recurrent_metadata.as_ref()
+    }
+
+    pub(crate) fn recurrent_batch_kind(&self) -> Option<RecurrentBatchKind> {
+        self.recurrent_batch_kind
+    }
+
+    pub(crate) fn prompt_chunk_attention_policy(&self) -> MultimodalAttentionPolicy {
+        self.paged_input_metadata()
+            .map_or(MultimodalAttentionPolicy::Causal, |metadata| {
+                metadata.prompt_chunk_attention_policy
+            })
+    }
+
     pub(crate) fn paged_metadata(
         &self,
     ) -> Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)> {
@@ -327,9 +431,10 @@ impl<'a> ModelForwardContext<'a> {
         self.cache.paged_layer(layer_idx)
     }
 
-    pub(crate) fn rope_positions(
+    pub(crate) fn text_positions(
         &mut self,
         device: &Device,
+        seq_len: usize,
     ) -> candle_core::Result<Option<&Tensor>> {
         if self.cache.rope_positions(device).is_some() {
             return Ok(self.cache.rope_positions(device));
@@ -338,36 +443,28 @@ impl<'a> ModelForwardContext<'a> {
             return Ok(None);
         };
         let location = device.location();
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.rope_positions.entry(location)
-        {
-            let positions = seqlen_offsets
-                .iter()
-                .copied()
-                .map(u32::try_from)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(candle_core::Error::wrap)?;
-            entry.insert(Tensor::from_vec(positions, seqlen_offsets.len(), device)?);
+        let key = (location, seq_len);
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.rope_positions.entry(key) {
+            entry.insert(text_positions_tensor(seqlen_offsets, seq_len, device)?);
         }
-        Ok(self.rope_positions.get(&location))
+        Ok(self.rope_positions.get(&key))
     }
 
-    pub(crate) fn rope_positions_from_offsets(
+    pub(crate) fn text_positions_from_offsets(
         &self,
         seqlen_offsets: &[usize],
+        seq_len: usize,
         device: &Device,
     ) -> candle_core::Result<Tensor> {
-        let positions = seqlen_offsets
-            .iter()
-            .copied()
-            .map(u32::try_from)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(candle_core::Error::wrap)?;
-        Tensor::from_vec(positions, seqlen_offsets.len(), device)
+        text_positions_tensor(seqlen_offsets, seq_len, device)
     }
 
     pub(crate) fn is_first_prompt_chunk(&self) -> bool {
         self.cache.is_first_prompt_chunk()
+    }
+
+    pub(crate) fn is_final_prompt_chunk(&self) -> bool {
+        self.cache.is_final_prompt_chunk()
     }
 
     pub(crate) fn mask_cache<'b>(&'b self, normal_cache: &'b [KvCache]) -> ForwardMaskCache<'b> {
@@ -381,6 +478,20 @@ impl<'a> ModelForwardContext<'a> {
         LogitsSelection::from_context_lens(logits, self.context_lens, &[logits.device().clone()])?
             .select(logits)
     }
+}
+
+pub(crate) fn text_positions_tensor(
+    seqlen_offsets: &[usize],
+    seq_len: usize,
+    device: &Device,
+) -> candle_core::Result<Tensor> {
+    let mut positions = Vec::with_capacity(seqlen_offsets.len() * seq_len);
+    for offset in seqlen_offsets {
+        for seq_idx in 0..seq_len {
+            positions.push(u32::try_from(offset + seq_idx).map_err(candle_core::Error::wrap)?);
+        }
+    }
+    Tensor::from_vec(positions, (seqlen_offsets.len() * seq_len,), device)
 }
 
 #[derive(Clone, Debug)]
@@ -547,6 +658,8 @@ pub struct GeneralMetadata {
     pub cache_engine: Option<CacheEngine>,
     pub model_metadata: Option<Arc<dyn ModelConfigLike + Send + Sync>>,
     pub modalities: Modalities,
+    // UQFF writes force the whole model onto CPU, so the pipeline is not servable afterwards.
+    pub loaded_for_uqff_write: bool,
 }
 
 impl GeneralMetadata {
@@ -578,6 +691,23 @@ pub trait PreProcessingMixin: MetadataMixin {
 
 pub trait IsqPipelineMixin {
     fn re_isq_model(&mut self, dtype: IsqType) -> Result<()>;
+
+    /// Start collecting activation statistics from live traffic on every ISQ-tracked layer.
+    fn begin_calibration(&mut self) -> Result<()> {
+        anyhow::bail!("This pipeline does not support online calibration.")
+    }
+
+    fn calibration_status(&self) -> Result<isq_flow::CalibrationStatus> {
+        anyhow::bail!("This pipeline does not support online calibration.")
+    }
+
+    /// Requantize with the collected statistics and swap the layers into the live model.
+    fn apply_calibration(
+        &mut self,
+        _save_cimatrix: Option<std::path::PathBuf>,
+    ) -> Result<isq_flow::CalibrationStatus> {
+        anyhow::bail!("This pipeline does not support online calibration.")
+    }
 }
 
 pub trait CacheManagerMixin {
@@ -766,6 +896,10 @@ pub enum ForwardInputsResult {
         rates: Vec<usize>,
         channels: Vec<usize>,
     },
+    BlockGeneration {
+        token_blocks: Vec<Vec<u32>>,
+        denoise_time: std::time::Duration,
+    },
 }
 
 impl ForwardInputsResult {
@@ -792,6 +926,13 @@ impl ForwardInputsResult {
                 rates: vec![rates[bs_idx]],
                 channels: vec![channels[bs_idx]],
             }),
+            Self::BlockGeneration {
+                token_blocks,
+                denoise_time,
+            } => Ok(Self::BlockGeneration {
+                token_blocks: vec![token_blocks[bs_idx].clone()],
+                denoise_time: *denoise_time,
+            }),
         }
     }
 
@@ -808,13 +949,9 @@ impl ForwardInputsResult {
             }),
             Self::Image { .. } => Ok(self.clone()),
             Self::Speech { .. } => Ok(self.clone()),
+            Self::BlockGeneration { .. } => Ok(self.clone()),
         }
     }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct FileListCache {
-    files: Vec<String>,
 }
 
 #[async_trait::async_trait]
@@ -840,6 +977,20 @@ pub trait Pipeline:
         candle_core::bail!("This pipeline does not support speculative decoding attachment.")
     }
 
+    /// Append pre-sampled token blocks (block-diffusion canvases) to the sequences via the
+    /// standard per-token finalize path. Overridden by pipelines whose models emit
+    /// `ForwardInputsResult::BlockGeneration`.
+    async fn sample_block_gen(
+        &self,
+        _input_seqs: &mut [&mut Sequence],
+        _token_blocks: Vec<Vec<u32>>,
+        _denoise_times: Vec<std::time::Duration>,
+        _prefix_cacher: &mut PrefixCacheManagerV2,
+        _disable_eos_stop: bool,
+    ) -> Result<(), candle_core::Error> {
+        candle_core::bail!("This pipeline does not support block generation.")
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_sample_speculative_causal_gen(
         &mut self,
@@ -847,10 +998,39 @@ pub trait Pipeline:
         _logits: &[Tensor],
         _prefix_cacher: &mut PrefixCacheManagerV2,
         _disable_eos_stop: bool,
-        _rng: Arc<ParkingLotMutex<Isaac64Rng>>,
+        _rng: Arc<std::sync::Mutex<Isaac64Rng>>,
         _metadata: Option<PagedAttentionMeta>,
     ) -> Result<bool, candle_core::Error> {
         Ok(false)
+    }
+
+    fn snapshot_paged_recurrent_prefix(
+        &mut self,
+        seq: &Sequence,
+        prefix_cacher: &mut PrefixCacheManagerV2,
+        block_size: usize,
+        cached_tokens: usize,
+    ) -> Result<(), candle_core::Error> {
+        if cached_tokens == 0
+            || !cached_tokens.is_multiple_of(block_size)
+            || !self.cache().is_hybrid()
+        {
+            return Ok(());
+        }
+        let Some(slot_idx) = seq.recurrent_state_idx() else {
+            return Ok(());
+        };
+
+        let snapshots = self.cache().hybrid().snapshot_recurrent_state(slot_idx)?;
+        if snapshots.is_empty() {
+            return Ok(());
+        }
+        let block_hashes = compute_block_hashes(seq.get_toks(), block_size, seq.mm_features(), &[]);
+        let n_blocks = cached_tokens / block_size;
+        if block_hashes.len() >= n_blocks {
+            prefix_cacher.add_paged_recurrent_prefix(block_hashes[..n_blocks].to_vec(), snapshots);
+        }
+        Ok(())
     }
 
     /// Returns the total of model execution time.
@@ -862,7 +1042,7 @@ pub trait Pipeline:
         return_raw_logits: bool,
         prefix_cacher: &mut PrefixCacheManagerV2,
         disable_eos_stop: bool,
-        rng: Arc<ParkingLotMutex<Isaac64Rng>>,
+        rng: Arc<std::sync::Mutex<Isaac64Rng>>,
         backend_metadata: CacheBackendMetadata,
     ) -> Result<Duration, candle_core::Error> {
         match backend_metadata {
@@ -1103,13 +1283,45 @@ pub trait Pipeline:
                         response::send_speech_responses(input_seqs, &pcms, &rates, &channels)
                             .await?;
                     }
+                    ForwardInputsResult::BlockGeneration { .. } => {
+                        let mut denoise_times = Vec::with_capacity(logits.len());
+                        let token_blocks = logits
+                            .into_iter()
+                            .map(|r| {
+                                #[allow(irrefutable_let_patterns)]
+                                let ForwardInputsResult::BlockGeneration {
+                                    token_blocks,
+                                    denoise_time,
+                                } = r
+                                else {
+                                    unreachable!(
+                                        "All results must have same type, `BlockGeneration`"
+                                    )
+                                };
+                                denoise_times.push(denoise_time);
+                                token_blocks
+                                    .into_iter()
+                                    .next()
+                                    .expect("Must have at least 1 element.")
+                            })
+                            .collect::<Vec<_>>();
+                        self.sample_block_gen(
+                            input_seqs,
+                            token_blocks,
+                            denoise_times,
+                            prefix_cacher,
+                            disable_eos_stop,
+                        )
+                        .await?;
+                    }
                 }
                 let end = Instant::now();
                 exec_duration += end.duration_since(start);
 
                 Ok(exec_duration)
             }
-            CacheBackendMetadata::PagedAttention { metadata } => {
+            CacheBackendMetadata::PagedAttention { mut metadata } => {
+                let block_size = metadata.block_size;
                 let speculative_metadata = metadata.clone();
                 // For hybrid models, build state_indices tensor from sequences'
                 // recurrent_state_idx so recurrent layers are active during forward.
@@ -1131,9 +1343,10 @@ pub trait Pipeline:
                             .filter_map(|seq| seq.recurrent_state_idx().map(|idx| idx as u32))
                             .collect();
                         if indices.len() == input_seqs.len() {
-                            if let Ok(si) = Tensor::from_vec(indices, (input_seqs.len(),), &device)
+                            if let Ok(si) =
+                                Tensor::from_vec(indices.clone(), (input_seqs.len(),), &device)
                             {
-                                hybrid_cache.set_state_indices(Some(si));
+                                hybrid_cache.set_state_indices_with_host(Some(si), Some(indices));
                             }
                         }
                     }
@@ -1148,48 +1361,92 @@ pub trait Pipeline:
                 } else {
                     None
                 };
-                let should_chunk = chunk_size.is_some_and(|chunk_size| {
-                    input_seqs.iter().any(|seq| {
-                        seq.get_toks().len().saturating_sub(seq.prefix_cache_len()) > chunk_size
-                    })
+                if chunk_size.is_some() {
+                    self.get_processor()
+                        .inputs_processor()
+                        .prepare_for_paged_prompt_planning(
+                            self.tokenizer(),
+                            input_seqs,
+                            &self.device(),
+                            self.get_input_processor_config(),
+                            Some(&mut metadata),
+                        )
+                        .map_err(|e| candle_core::Error::msg(e.to_string()))?;
+                    for seq in input_seqs.iter_mut() {
+                        seq.clip_prefix_cache_len_for_non_causal_mm_features(metadata.block_size);
+                    }
+                }
+                let has_deferred_multimodal_prompt = input_seqs.iter().any(|seq| {
+                    (seq.has_images() || seq.has_audios() || seq.has_videos())
+                        && seq.mm_features().is_empty()
                 });
+                let chunk_plans = (!has_deferred_multimodal_prompt)
+                    .then(|| {
+                        chunk_size.map(|chunk_size| {
+                            input_seqs
+                                .iter()
+                                .map(|seq| {
+                                    build_prompt_chunk_plan(
+                                        seq.get_toks().len(),
+                                        seq.prefix_cache_len(),
+                                        chunk_size,
+                                        seq.mm_features(),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .flatten();
+                let should_chunk = chunk_plans
+                    .as_ref()
+                    .is_some_and(|plans| plans.iter().any(|plan| plan.len() > 1));
                 let (logits, raw_out_logits, embedding_logits, mut exec_duration) = {
-                    let inputs_iter = if let (Some(chunk_size), true) = (chunk_size, should_chunk) {
+                    let inputs_iter = if let (Some(chunk_plans), true) = (chunk_plans, should_chunk)
+                    {
                         let originals = input_seqs
                             .iter()
                             .map(|seq| (seq.get_toks().to_vec(), seq.prefix_cache_len()))
                             .collect::<Vec<_>>();
-                        let mut starts = originals
-                            .iter()
-                            .map(|(_, prefix_len)| *prefix_len)
-                            .collect::<Vec<_>>();
-                        let total_lens = originals
-                            .iter()
-                            .map(|(tokens, _)| tokens.len())
-                            .collect::<Vec<_>>();
+                        let mut plan_indices = vec![0usize; chunk_plans.len()];
                         let mut inputs = Vec::new();
-                        while starts
+                        while plan_indices
                             .iter()
-                            .zip(total_lens.iter())
-                            .any(|(start, total)| *start < *total)
+                            .zip(chunk_plans.iter())
+                            .any(|(plan_idx, plan)| *plan_idx < plan.len())
                         {
-                            let active_indices = starts
+                            let attention_policy = plan_indices
                                 .iter()
-                                .zip(total_lens.iter())
+                                .zip(chunk_plans.iter())
+                                .find_map(|(plan_idx, plan)| plan.get(*plan_idx))
+                                .expect("at least one chunk plan is active")
+                                .attention_policy;
+                            let active_indices = plan_indices
+                                .iter()
+                                .zip(chunk_plans.iter())
                                 .enumerate()
-                                .filter_map(|(idx, (start, total))| {
-                                    (*start < *total).then_some(idx)
+                                .filter_map(|(idx, (plan_idx, plan))| {
+                                    plan.get(*plan_idx)
+                                        .filter(|chunk| chunk.attention_policy == attention_policy)
+                                        .map(|_| idx)
                                 })
                                 .collect::<Vec<_>>();
 
+                            let mut recurrent_boundaries = Vec::new();
                             for &seq_idx in &active_indices {
-                                let start = starts[seq_idx];
-                                let end = (start + chunk_size).min(total_lens[seq_idx]);
+                                let chunk = chunk_plans[seq_idx][plan_indices[seq_idx]];
                                 let seq = &mut input_seqs[seq_idx];
-                                seq.set_prefix_cache_len(start);
-                                seq.set_prefill_toks(originals[seq_idx].0[..end].to_vec());
+                                seq.set_prefix_cache_len(chunk.start);
+                                seq.set_prefill_toks(originals[seq_idx].0[..chunk.end].to_vec());
+                                if chunk.end % block_size == 0 {
+                                    recurrent_boundaries.push((seq_idx, chunk.end));
+                                }
                             }
 
+                            let mut chunk_metadata = metadata.clone();
+                            chunk_metadata.prompt_chunk_attention_policy = attention_policy;
+                            chunk_metadata.is_final_prompt_chunk = active_indices
+                                .iter()
+                                .all(|&idx| plan_indices[idx] + 1 == chunk_plans[idx].len());
                             let mut active_input_seqs = input_seqs
                                 .iter_mut()
                                 .enumerate()
@@ -1197,6 +1454,7 @@ pub trait Pipeline:
                                     active_indices.contains(&idx).then_some(&mut **seq)
                                 })
                                 .collect::<Vec<_>>();
+                            chunk_metadata.set_noncausal_mm_context(active_input_seqs.as_slice());
                             let mut processed =
                                 self.get_processor().inputs_processor().process_inputs(
                                     self.tokenizer(),
@@ -1209,7 +1467,7 @@ pub trait Pipeline:
                                     return_raw_logits,
                                     self.get_metadata().sliding_window,
                                     self.get_input_processor_config(),
-                                    Some(metadata.clone()),
+                                    Some(chunk_metadata),
                                     self.device_mapper(),
                                 );
                             drop(active_input_seqs);
@@ -1218,10 +1476,9 @@ pub trait Pipeline:
                                     *seq_idx = active_indices[*seq_idx];
                                 }
                             }
-                            inputs.push(processed);
+                            inputs.push((processed, recurrent_boundaries));
                             for &seq_idx in &active_indices {
-                                starts[seq_idx] =
-                                    (starts[seq_idx] + chunk_size).min(total_lens[seq_idx]);
+                                plan_indices[seq_idx] += 1;
                             }
                         }
                         for (seq, (tokens, prefix_len)) in
@@ -1232,19 +1489,23 @@ pub trait Pipeline:
                         }
                         inputs
                     } else {
-                        vec![self.get_processor().inputs_processor().process_inputs(
-                            self.tokenizer(),
-                            input_seqs,
-                            is_prompt,
-                            self.get_metadata().is_xlora,
-                            &self.device(),
-                            self.get_metadata().no_kv_cache,
-                            None,
-                            return_raw_logits,
-                            self.get_metadata().sliding_window,
-                            self.get_input_processor_config(),
-                            Some(metadata),
-                            self.device_mapper(),
+                        metadata.set_noncausal_mm_context(input_seqs);
+                        vec![(
+                            self.get_processor().inputs_processor().process_inputs(
+                                self.tokenizer(),
+                                input_seqs,
+                                is_prompt,
+                                self.get_metadata().is_xlora,
+                                &self.device(),
+                                self.get_metadata().no_kv_cache,
+                                None,
+                                return_raw_logits,
+                                self.get_metadata().sliding_window,
+                                self.get_input_processor_config(),
+                                Some(metadata),
+                                self.device_mapper(),
+                            ),
+                            Vec::new(),
                         )]
                     };
 
@@ -1254,7 +1515,7 @@ pub trait Pipeline:
                     let mut embedding_logits = vec![None; input_seqs.len()];
 
                     let mut exec_duration = Duration::ZERO;
-                    for (i, inputs) in inputs_iter.into_iter().enumerate() {
+                    for (i, (inputs, recurrent_boundaries)) in inputs_iter.into_iter().enumerate() {
                         let InputProcessorOutput {
                             inputs,
                             seq_indices,
@@ -1264,6 +1525,15 @@ pub trait Pipeline:
                         let raw_logits = self.forward_inputs(inputs, return_raw_logits)?;
                         let end = Instant::now();
                         exec_duration += end.duration_since(start);
+
+                        for (seq_idx, end) in recurrent_boundaries {
+                            self.snapshot_paged_recurrent_prefix(
+                                &*input_seqs[seq_idx],
+                                prefix_cacher,
+                                block_size,
+                                end,
+                            )?;
+                        }
 
                         for (logit_idx, seq_idx) in seq_indices.into_iter().enumerate() {
                             if let ForwardInputsResult::RawLogits { logits } = &raw_logits {
@@ -1434,6 +1704,37 @@ pub trait Pipeline:
                         response::send_speech_responses(input_seqs, &pcms, &rates, &channels)
                             .await?;
                     }
+                    ForwardInputsResult::BlockGeneration { .. } => {
+                        let mut denoise_times = Vec::with_capacity(logits.len());
+                        let token_blocks = logits
+                            .into_iter()
+                            .map(|r| {
+                                #[allow(irrefutable_let_patterns)]
+                                let ForwardInputsResult::BlockGeneration {
+                                    token_blocks,
+                                    denoise_time,
+                                } = r
+                                else {
+                                    unreachable!(
+                                        "All results must have same type, `BlockGeneration`"
+                                    )
+                                };
+                                denoise_times.push(denoise_time);
+                                token_blocks
+                                    .into_iter()
+                                    .next()
+                                    .expect("Must have at least 1 element.")
+                            })
+                            .collect::<Vec<_>>();
+                        self.sample_block_gen(
+                            input_seqs,
+                            token_blocks,
+                            denoise_times,
+                            prefix_cacher,
+                            disable_eos_stop,
+                        )
+                        .await?;
+                    }
                 }
                 let end = Instant::now();
                 exec_duration += end.duration_since(start);
@@ -1449,7 +1750,7 @@ pub trait Pipeline:
         logits: Vec<Tensor>,
         prefix_cacher: &mut PrefixCacheManagerV2,
         disable_eos_stop: bool,
-        rng: Arc<ParkingLotMutex<Isaac64Rng>>,
+        rng: Arc<std::sync::Mutex<Isaac64Rng>>,
     ) -> Result<(), candle_core::Error>;
 
     fn category(&self) -> ModelCategory;

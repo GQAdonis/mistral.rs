@@ -13,7 +13,7 @@ use crate::{
     amoe::AnyMoeBaseModelMixin,
     attention::{AttentionMask, SdpaParams},
     device_map::{DeviceMappedMask, DeviceMapper},
-    layers::{embedding, Activation, CausalMasker, Llama3RotaryEmbedding, RmsNorm, Sdpa},
+    layers::{embedding, CausalMasker, Llama3RotaryEmbedding, RmsNorm, Sdpa},
     moe::{MoEExperts, MoEExpertsConfig},
     paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
     pipeline::{
@@ -168,9 +168,9 @@ impl CausalSelfAttention {
 
         if self.use_rope {
             let rope_positions = ctx
-                .rope_positions(q.device())?
+                .text_positions(q.device(), q.dim(2)?)?
                 .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?;
-            (q, k) = self.rotary_emb.forward_positions(&q, &k, rope_positions)?;
+            (q, k) = self.rotary_emb.forward(&q, &k, rope_positions)?;
         }
 
         if let Some(qk_norm) = &self.norm {
@@ -246,65 +246,10 @@ impl CausalSelfAttention {
         self.o_proj.forward(&y)
     }
 }
-
-struct Mlp {
-    gate: Arc<dyn QuantMethod>,
-    up: Arc<dyn QuantMethod>,
-    down: Arc<dyn QuantMethod>,
-    act: Activation,
-}
-
-impl Mlp {
-    fn new(
-        vb: ShardedVarBuilder,
-        hidden_size: usize,
-        intermediate_size: usize,
-        quantization_config: &Option<QuantizedConfig>,
-        hidden_act: Activation,
-        comm: &Arc<mistralrs_quant::Comm>,
-    ) -> Result<Self> {
-        Ok(Self {
-            gate: ColumnParallelLayer::new(
-                hidden_size,
-                intermediate_size,
-                quantization_config,
-                false,
-                comm,
-                vb.pp("gate_proj"),
-            )?,
-            up: ColumnParallelLayer::new(
-                hidden_size,
-                intermediate_size,
-                quantization_config,
-                false,
-                comm,
-                vb.pp("up_proj"),
-            )?,
-            down: RowParallelLayer::new(
-                intermediate_size,
-                hidden_size,
-                quantization_config,
-                false,
-                comm,
-                vb.pp("down_proj"),
-            )?,
-            act: hidden_act,
-        })
-    }
-
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let lhs = self.gate.forward(xs)?;
-        let rhs = self.up.forward(xs)?;
-
-        self.down
-            .forward(&crate::ops::mul_and_act(&lhs, &rhs, self.act)?)
-    }
-}
-
 /// MoE layer for Llama4 using the unified MoEExperts
 struct TextMoe {
     experts: MoEExperts,
-    shared_expert: Mlp,
+    shared_expert: crate::layers::Mlp,
     router: Arc<dyn QuantMethod>,
     topk: usize,
 }
@@ -342,7 +287,7 @@ impl TextMoe {
             vb.pp("router").set_device(layer_device),
         )?;
 
-        let shared_expert = Mlp::new(
+        let shared_expert = crate::layers::Mlp::new(
             vb.pp("shared_expert"),
             cfg.hidden_size,
             cfg.intermediate_size,
@@ -391,7 +336,7 @@ impl TextMoe {
 }
 
 enum MoeOrMlp {
-    Mlp(Mlp),
+    Mlp(crate::layers::Mlp),
     Moe(TextMoe),
 }
 
@@ -452,7 +397,7 @@ impl Block {
             )?;
             MoeOrMlp::Moe(moe)
         } else {
-            let mlp = Mlp::new(
+            let mlp = crate::layers::Mlp::new(
                 mapper.set_device(layer_idx, vb.pp("feed_forward"), loading_isq),
                 cfg.hidden_size,
                 cfg.intermediate_size_mlp,
@@ -576,10 +521,13 @@ impl TextModel {
                 mapper.set_nm_device(vb_lm_head, normal_loading_metadata.loading_isq),
             )?
         } else {
-            ReplicatedLayer::from_linear(candle_nn::Linear::new(
-                mapper.cast_nm_device(wte.embeddings(), normal_loading_metadata.loading_isq)?,
-                None,
-            ))?
+            ReplicatedLayer::from_linear(
+                candle_nn::Linear::new(
+                    mapper.cast_nm_device(wte.embeddings(), normal_loading_metadata.loading_isq)?,
+                    None,
+                ),
+                mapper.set_nm_device(vb_lm_head, normal_loading_metadata.loading_isq),
+            )?
         };
         let ln_f = RmsNorm::new(
             cfg.hidden_size,
@@ -676,7 +624,7 @@ impl TextModel {
         let mut x = input_embeds;
         let cache = &mut self.kv_cache.normal().0;
         let position_ids = ctx
-            .rope_positions(input_ids.device())?
+            .text_positions(input_ids.device(), input_ids.dim(1)?)?
             .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?
             .to_dtype(DType::I32)?;
         let mask_cache = ctx.mask_cache(cache);
@@ -743,39 +691,6 @@ impl TextModel {
 }
 
 impl IsqModel for TextModel {
-    fn get_layers(
-        &mut self,
-    ) -> (
-        Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
-        &dyn DeviceMapper,
-    ) {
-        let mut tensors = Vec::new();
-        tensors.push((&mut self.lm_head, None));
-        for (i, layer) in self.blocks.iter_mut().enumerate() {
-            tensors.push((&mut layer.attn.q_proj, Some(i)));
-            tensors.push((&mut layer.attn.k_proj, Some(i)));
-            tensors.push((&mut layer.attn.v_proj, Some(i)));
-            tensors.push((&mut layer.attn.o_proj, Some(i)));
-            match &mut layer.ff {
-                MoeOrMlp::Mlp(x) => {
-                    tensors.push((&mut x.gate, Some(i)));
-                    tensors.push((&mut x.up, Some(i)));
-                    tensors.push((&mut x.down, Some(i)));
-                }
-                MoeOrMlp::Moe(x) => {
-                    tensors.push((&mut x.router, Some(i)));
-                    for layer in x.experts.get_isq_layers() {
-                        tensors.push((layer, Some(i)));
-                    }
-                    tensors.push((&mut x.shared_expert.gate, Some(i)));
-                    tensors.push((&mut x.shared_expert.up, Some(i)));
-                    tensors.push((&mut x.shared_expert.down, Some(i)));
-                }
-            }
-        }
-        (tensors, &*self.mapper)
-    }
-
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         self.residual_tensors_m(uvb.pp("model"))
@@ -805,9 +720,6 @@ impl NormalModel for TextModel {
     }
     fn cache(&self) -> &crate::pipeline::EitherCache {
         &self.kv_cache
-    }
-    fn cache_mut(&mut self) -> &mut crate::pipeline::EitherCache {
-        &mut self.kv_cache
     }
     fn device(&self) -> &Device {
         &self.device

@@ -6,10 +6,11 @@ use anyhow::{Context, Result};
 use candle_core::Device;
 use mistralrs_core::{
     get_auto_device_map_params, get_model_dtype, get_tgt_non_granular_index, paged_attn_supported,
-    parse_isq_value, AutoDeviceMapParams, DefaultSchedulerMethod, DeviceLayerMapMetadata,
-    DeviceMapMetadata, DeviceMapSetting, Loader, LoaderBuilder, McpClientConfig, MemoryGpuConfig,
-    MistralRsBuilder, ModelLoaderConfig, ModelSelected, MtpConfig, PagedAttentionConfig,
-    PagedCacheType, SchedulerConfig, SearchCallback, SearchEmbeddingModel, TokenSource,
+    parse_isq_value, plan_paged_kv, AutoDeviceMapParams, DefaultSchedulerMethod,
+    DeviceLayerMapMetadata, DeviceMapMetadata, DeviceMapSetting, Loader, LoaderBuilder,
+    McpClientConfig, MemoryGpuConfig, MistralRsBuilder, ModelLoaderConfig, ModelSelected,
+    MtpConfig, PagedAttentionConfig, PagedCacheType, PagedKvModelRequest, SchedulerConfig,
+    SearchCallback, SearchEmbeddingModel, TokenSource,
 };
 use tracing::{debug, info, warn};
 
@@ -251,6 +252,9 @@ pub struct MistralRsForServerBuilder {
     /// Python code execution configuration
     code_exec_config: Option<mistralrs_core::CodeExecutionConfig>,
 
+    /// Shell execution configuration
+    shell_config: Option<mistralrs_core::ShellConfig>,
+
     /// Parking lot scheduler configuration (requires parking-lot-scheduler feature)
     #[cfg(feature = "parking-lot-scheduler")]
     scheduler_config: Option<mistralrs_core::parking_lot::ParkingLotSchedulerConfig>,
@@ -290,6 +294,7 @@ impl Default for MistralRsForServerBuilder {
             mtp_config: defaults::MTP_CONFIG,
             disable_eos_stop: false,
             code_exec_config: None,
+            shell_config: None,
             #[cfg(feature = "parking-lot-scheduler")]
             scheduler_config: None,
         }
@@ -677,6 +682,19 @@ impl MistralRsForServerBuilder {
         self
     }
 
+    pub fn with_shell_config(mut self, config: mistralrs_core::ShellConfig) -> Self {
+        self.shell_config = Some(config);
+        self
+    }
+
+    pub fn with_shell_config_optional(
+        mut self,
+        config: Option<mistralrs_core::ShellConfig>,
+    ) -> Self {
+        self.shell_config = config;
+        self
+    }
+
     /// Builds the configured mistral.rs instance.
     ///
     /// ### Examples
@@ -692,6 +710,7 @@ impl MistralRsForServerBuilder {
     ///     .await?;
     /// ```
     pub async fn build(self) -> Result<SharedMistralRsState> {
+        candle_core::utils::init_global_threadpool();
         // Determine if we're in single-model or multi-model mode
         if !self.models.is_empty() {
             self.build_multi_model().await
@@ -816,6 +835,9 @@ impl MistralRsForServerBuilder {
         if let Some(code_exec_config) = self.code_exec_config {
             builder = builder.with_code_execution(code_exec_config);
         }
+        if let Some(shell_config) = self.shell_config {
+            builder = builder.with_shell_execution(shell_config);
+        }
 
         let mistralrs = builder.build().await;
 
@@ -827,6 +849,8 @@ impl MistralRsForServerBuilder {
         if self.models.is_empty() {
             anyhow::bail!("No models configured for multi-model mode");
         }
+
+        mistralrs_core::distributed::begin_tensor_parallel_session(self.models.len())?;
 
         // Use the first model as the base configuration
         let first_model = &self.models[0];
@@ -874,7 +898,7 @@ impl MistralRsForServerBuilder {
         );
         let paged_attn = configure_paged_attn(&device, self.paged_attn);
 
-        let cache_config = init_cache_config(
+        let requested_cache_config = init_cache_config(
             self.paged_attn_block_size,
             self.paged_attn_gpu_mem,
             self.paged_attn_gpu_mem_usage,
@@ -882,6 +906,18 @@ impl MistralRsForServerBuilder {
             self.paged_cache_type,
             !paged_attn,
         )?;
+        let paged_kv_plan = plan_paged_kv(
+            &self
+                .models
+                .iter()
+                .map(|_| PagedKvModelRequest {
+                    paged_attn: requested_cache_config,
+                    max_num_seqs: self.max_seqs,
+                })
+                .collect::<Vec<_>>(),
+            Default::default(),
+        )?;
+        let first_cache_config = paged_kv_plan.paged_attn[0];
 
         let isq = first_model
             .in_situ_quant
@@ -901,7 +937,7 @@ impl MistralRsForServerBuilder {
             false,
             mapper,
             isq,
-            cache_config,
+            first_cache_config,
         )?;
         if let Some(mtp_config) = self.mtp_config.clone() {
             pipeline
@@ -936,7 +972,8 @@ impl MistralRsForServerBuilder {
         }
         loaded_model_ids.push(first_primary_id.clone());
 
-        let scheduler_config = init_scheduler_config(&cache_config, &pipeline, self.max_seqs).await;
+        let scheduler_config =
+            init_scheduler_config(&first_cache_config, &pipeline, self.max_seqs).await;
         let search_embedding_model =
             get_search_embedding_model(self.enable_search, self.search_embedding_model);
 
@@ -950,7 +987,8 @@ impl MistralRsForServerBuilder {
         .with_opt_log(self.log.clone())
         .with_no_kv_cache(self.no_kv_cache)
         .with_prefix_cache_n(self.prefix_cache_n)
-        .with_disable_eos_stop(self.disable_eos_stop);
+        .with_disable_eos_stop(self.disable_eos_stop)
+        .with_deferred_daemon_start(true);
         if first_primary_id != first_pipeline_name {
             builder = builder.with_model_id(first_primary_id.clone());
         }
@@ -962,6 +1000,9 @@ impl MistralRsForServerBuilder {
 
         if let Some(code_exec_config) = self.code_exec_config.clone() {
             builder = builder.with_code_execution(code_exec_config);
+        }
+        if let Some(shell_config) = self.shell_config.clone() {
+            builder = builder.with_shell_execution(shell_config);
         }
 
         let mistralrs = builder.build().await;
@@ -975,7 +1016,7 @@ impl MistralRsForServerBuilder {
         }
 
         // Load additional models
-        for model_config in self.models.iter().skip(1) {
+        for (model_index, model_config) in self.models.iter().enumerate().skip(1) {
             info!(
                 "Loading additional model from config key: {}",
                 model_config.model_id
@@ -1024,8 +1065,16 @@ impl MistralRsForServerBuilder {
                 false,
                 mapper,
                 isq,
-                cache_config,
+                paged_kv_plan.paged_attn[model_index],
             )?;
+
+            // Each model gets its own scheduler
+            let scheduler_config = init_scheduler_config(
+                &paged_kv_plan.paged_attn[model_index],
+                &pipeline,
+                self.max_seqs,
+            )
+            .await;
 
             // Use the pipeline's name() as the canonical ID, but allow an alias.
             let pipeline_name = pipeline.lock().await.name();
@@ -1062,6 +1111,9 @@ impl MistralRsForServerBuilder {
             }
             if let Some(code_exec_config) = self.code_exec_config.clone() {
                 add_model_config = add_model_config.with_code_execution(code_exec_config);
+            }
+            if let Some(shell_config) = self.shell_config.clone() {
+                add_model_config = add_model_config.with_shell_execution(shell_config);
             }
 
             mistralrs
@@ -1115,6 +1167,11 @@ impl MistralRsForServerBuilder {
                 loaded_model_ids[0], self.models[0].model_id
             );
         }
+
+        if mistralrs_core::distributed::is_daemon() {
+            mistralrs.run_daemon_replicator_forever();
+        }
+
         Ok(mistralrs)
     }
 }
@@ -1203,13 +1260,15 @@ fn mistralrs_instance_info(loader: &dyn Loader) {
 
 /// Determines whether paged attention should be enabled based on device type and preferences.
 fn configure_paged_attn(device: &Device, paged_attn: Option<bool>) -> bool {
-    if device.is_cpu() {
+    if mistralrs_core::distributed::use_nccl() {
+        paged_attn.unwrap_or(defaults::PAGED_ATTN_CUDA)
+    } else if device.is_cpu() {
         if paged_attn == Some(true) {
             warn!("Paged attention is not supported on CPU.");
         }
 
         defaults::PAGED_ATTN_CPU
-    } else if device.is_cuda() || mistralrs_core::distributed::use_nccl() {
+    } else if device.is_cuda() {
         paged_attn.unwrap_or(defaults::PAGED_ATTN_CUDA)
     } else if device.is_metal() {
         paged_attn.unwrap_or(defaults::PAGED_ATTN_METAL)

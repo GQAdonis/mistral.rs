@@ -30,7 +30,6 @@ use std::any::Any;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
-use parking_lot::Mutex as ParkingLotMutex;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 
@@ -257,7 +256,11 @@ impl Loader for SpeechLoader {
             anyhow::bail!("Device mapping is not supported for speech models.")
         }
 
-        mistralrs_quant::set_immediate_isq(in_situ_quant, vec![Regex::new(".*")?]);
+        mistralrs_quant::set_immediate_isq(
+            in_situ_quant,
+            vec![Regex::new(".*")?],
+            mistralrs_quant::IsqCaptureMode::Immediate,
+        );
 
         let cfg: DiaConfig = serde_json::from_str(&std::fs::read_to_string(&paths.config)?)?;
 
@@ -268,7 +271,7 @@ impl Loader for SpeechLoader {
         let use_nccl = mistralrs_quant::distributed::use_nccl();
         let available_devices = if let Ok(payload) = env::var(distributed::IS_DAEMON_FLAG) {
             let payload: WorkerTransferData = serde_json::from_str(&payload)?;
-            let WorkerTransferData::Init { id: _, worker_rank } = payload;
+            let WorkerTransferData::Init { worker_rank, .. } = payload;
             vec![candle_core::Device::new_cuda(worker_rank + 1)?]
         } else if use_nccl || use_ring() {
             vec![candle_core::Device::new_cuda(0)?]
@@ -324,6 +327,7 @@ impl Loader for SpeechLoader {
                     input: vec![SupportedModality::Text],
                     output: vec![SupportedModality::Audio],
                 },
+                loaded_for_uqff_write: false,
             }),
             dummy_cache: EitherCache::Full(Cache::new(0, false)),
             cfg: self
@@ -431,7 +435,7 @@ impl Pipeline for SpeechPipeline {
         _logits: Vec<Tensor>,
         _prefix_cacher: &mut PrefixCacheManagerV2,
         _disable_eos_stop: bool,
-        _srng: Arc<ParkingLotMutex<Isaac64Rng>>,
+        _srng: Arc<std::sync::Mutex<Isaac64Rng>>,
     ) -> Result<(), candle_core::Error> {
         candle_core::bail!("`sample_causal_gen` is incompatible with `SpeechPipeline`");
     }

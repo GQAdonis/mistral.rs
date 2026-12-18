@@ -10,9 +10,8 @@ use mistralrs_quant::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
-use parking_lot::Mutex;
 
 use crate::{
     amoe::{AnyMoeBaseModelMixin, AnyMoeConfig, AnyMoeExpertType, MlpLayer, MoeMlp},
@@ -27,7 +26,7 @@ use crate::{
     pipeline::{
         text_models_inputs_processor::{FlashParams, PagedAttentionInputMetadata},
         EitherCache, ForwardMaskCache, IsqModel, KvCache, ModelForwardContext,
-        NormalLoadingMetadata, NormalModel,
+        NormalLoadingMetadata, NormalModel, RecurrentBatchKind,
     },
     serde_default_fn,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
@@ -221,9 +220,6 @@ impl GraniteMlp {
 impl MlpLayer for GraniteMlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         self.forward(xs)
-    }
-    fn get_isq_layers(&mut self) -> Vec<&mut Arc<dyn QuantMethod>> {
-        vec![&mut self.input_linear, &mut self.output_linear]
     }
     fn clone(&self) -> Box<dyn MlpLayer> {
         Box::new(Self {
@@ -482,8 +478,6 @@ struct MambaLayerCache {
     pub conv_state: Tensor,
     /// SSM state: (batch, n_heads, head_dim, d_state)
     pub ssm_state: Tensor,
-    /// Current sequence length offset for this layer
-    pub seqlen_offset: usize,
 }
 
 impl MambaLayerCache {
@@ -503,14 +497,12 @@ impl MambaLayerCache {
         Ok(Self {
             conv_state,
             ssm_state,
-            seqlen_offset: 0,
         })
     }
 
     pub fn reset(&mut self) -> Result<()> {
         self.conv_state = self.conv_state.zeros_like()?;
         self.ssm_state = self.ssm_state.zeros_like()?;
-        self.seqlen_offset = 0;
         Ok(())
     }
 }
@@ -520,7 +512,6 @@ impl Clone for MambaLayerCache {
         Self {
             conv_state: self.conv_state.clone(),
             ssm_state: self.ssm_state.clone(),
-            seqlen_offset: self.seqlen_offset,
         }
     }
 }
@@ -712,7 +703,12 @@ impl MambaLayer {
         })
     }
 
-    fn forward(&self, x: &Tensor, cache: &mut MambaLayerCache) -> Result<Tensor> {
+    fn forward(
+        &self,
+        x: &Tensor,
+        cache: &mut MambaLayerCache,
+        batch_kind: RecurrentBatchKind,
+    ) -> Result<Tensor> {
         let (batch_size, seq_len, _) = x.dims3()?;
         let dtype = x.dtype();
         let groups_time_state_size = self.n_groups * self.ssm_state_size;
@@ -731,11 +727,10 @@ impl MambaLayer {
             self.num_heads,
         )?;
 
-        // Check if we're in cached single-token mode
-        let use_cache = cache.seqlen_offset > 0 && seq_len == 1;
-
-        let y = if use_cache {
-            // Cached single-token forward
+        let y = if matches!(batch_kind, RecurrentBatchKind::Decode) {
+            if seq_len != 1 {
+                candle_core::bail!("Mamba decode expects a single-token query.");
+            }
             self.forward_cached(
                 &hidden_states_b_c.squeeze(1)?,
                 &dt.squeeze(1)?,
@@ -744,7 +739,6 @@ impl MambaLayer {
             )?
             .unsqueeze(1)?
         } else {
-            // Full sequence forward (no fast path, pure torch implementation)
             self.forward_full(&hidden_states_b_c, &dt, cache, batch_size, seq_len)?
         };
 
@@ -900,7 +894,6 @@ impl MambaLayer {
         // Reshape output: (batch, num_heads, head_dim) -> (batch, intermediate_size)
         let y = y.reshape((batch_size, self.intermediate_size))?;
 
-        cache.seqlen_offset += 1;
         Ok(y)
     }
 
@@ -1048,7 +1041,6 @@ impl MambaLayer {
             )?;
 
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
-            cache.seqlen_offset = seq_len;
             y.reshape((batch_size, seq_len, self.intermediate_size))
         } else if use_metal {
             // Metal kernel handles dt_bias + softplus + clamp internally
@@ -1071,7 +1063,6 @@ impl MambaLayer {
             )?;
 
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
-            cache.seqlen_offset = seq_len;
             y.reshape((batch_size, seq_len, self.intermediate_size))
         } else {
             // CPU fallback: per-timestep Rust loop
@@ -1135,7 +1126,6 @@ impl MambaLayer {
             }
 
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
-            cache.seqlen_offset = seq_len;
 
             let y = Tensor::stack(&outputs, 1)?;
             y.reshape((batch_size, seq_len, self.intermediate_size))
@@ -1154,10 +1144,15 @@ struct MambaBlock {
 }
 
 impl MambaBlock {
-    fn forward(&self, x: &Tensor, cache: &mut MambaLayerCache) -> Result<Tensor> {
+    fn forward(
+        &self,
+        x: &Tensor,
+        cache: &mut MambaLayerCache,
+        batch_kind: RecurrentBatchKind,
+    ) -> Result<Tensor> {
         let residual = x;
         let x = self.rms_1.forward(x)?;
-        let mamba_out = self.mamba.forward(&x, cache)?;
+        let mamba_out = self.mamba.forward(&x, cache, batch_kind)?;
         let mamba_out = scale_tensor(mamba_out, self.residual_multiplier)?;
         let x = (mamba_out + residual)?;
         let residual = &x;
@@ -1291,9 +1286,9 @@ impl CausalSelfAttention {
 
         (q, k) = if let Some(ref rotary_emb) = self.rotary_emb {
             let positions = ctx
-                .rope_positions(q.device())?
+                .text_positions(q.device(), q.dim(2)?)?
                 .ok_or_else(|| candle_core::Error::msg("missing RoPE positions"))?;
-            rotary_emb.forward_positions(&q, &k, positions)?
+            rotary_emb.forward(&q, &k, positions)?
         } else {
             (q, k)
         };
@@ -1680,10 +1675,13 @@ impl GraniteMoeHybrid {
                 mapper.set_nm_device(vb_lm_head, normal_loading_metadata.loading_isq),
             )?
         } else {
-            ReplicatedLayer::from_linear(candle_nn::Linear::new(
-                mapper.cast_nm_device(wte.embeddings(), normal_loading_metadata.loading_isq)?,
-                None,
-            ))?
+            ReplicatedLayer::from_linear(
+                candle_nn::Linear::new(
+                    mapper.cast_nm_device(wte.embeddings(), normal_loading_metadata.loading_isq)?,
+                    None,
+                ),
+                mapper.set_nm_device(vb_lm_head, normal_loading_metadata.loading_isq),
+            )?
         };
         let ln_f = RmsNorm::new(
             cfg.hidden_size,
@@ -1831,6 +1829,7 @@ impl GraniteMoeHybrid {
                 conv_dim: cfg.mamba_conv_dim(),
                 conv_width: cfg.mamba_d_conv,
                 state_dims: vec![cfg.mamba_n_heads(), cfg.mamba_d_head(), cfg.mamba_d_state],
+                recurrent_dtype: None,
             },
         };
 
@@ -1887,11 +1886,15 @@ impl GraniteMoeHybrid {
         x = scale_tensor(x, self.embedding_multiplier)?;
 
         // Get both internal cache and pipeline cache
-        let mut internal_cache = self.hybrid_cache.lock();
+        let mut internal_cache = self.hybrid_cache.lock().unwrap();
         let mut pipeline_cache = self.kv_cache.hybrid();
 
-        // Get state_indices for Mamba layers from pipeline cache
-        let state_indices = pipeline_cache.state_indices().cloned();
+        let recurrent_metadata = ctx.recurrent_metadata().cloned();
+        let recurrent_batch_kind = recurrent_metadata
+            .as_ref()
+            .map(|metadata| metadata.batch_kind())
+            .or_else(|| ctx.recurrent_batch_kind())
+            .unwrap_or(RecurrentBatchKind::Prefill);
 
         let paged_mask_cache = ForwardMaskCache::Paged(ctx.seqlen_offsets());
         let mask_cache = if ctx.is_paged() {
@@ -1930,47 +1933,39 @@ impl GraniteMoeHybrid {
                     }
                 }
                 DecoderLayer::Mamba(block) => {
-                    // Use pooled recurrent state whenever state indices are available.
-                    // This is required for hybrid continuous batching and prefix-cache restore.
-                    if let (Some(ref indices), Some(HybridLayerCache::Recurrent(pool))) =
-                        (&state_indices, pipeline_cache.get_mut(layer_idx))
-                    {
+                    if let (Some(metadata), Some(HybridLayerCache::Recurrent(pool))) = (
+                        recurrent_metadata.as_ref(),
+                        pipeline_cache.get_mut(layer_idx),
+                    ) {
+                        let indices = metadata.state_indices();
                         let conv_state = pool.gather_conv_state(indices)?;
                         let ssm_state = pool.gather_recurrent_state(indices)?;
 
-                        // Get seqlen_offset from first sequence (assumes all same phase)
-                        let first_idx: u32 = indices.i(0)?.to_scalar()?;
-                        let seqlen_offset = pool.get_seqlen_offset(first_idx as usize);
-
-                        // Create temporary cache with gathered states
                         let mut temp_cache = MambaLayerCache {
                             conv_state,
                             ssm_state,
-                            seqlen_offset,
                         };
 
-                        // Run Mamba forward
-                        x = block.forward(&x, &mut temp_cache)?;
+                        x = block.forward(&x, &mut temp_cache, metadata.batch_kind())?;
 
-                        // Scatter updated states back to pool
-                        pool.scatter_conv_state(indices, &temp_cache.conv_state)?;
-                        pool.scatter_recurrent_state(indices, &temp_cache.ssm_state)?;
-
-                        // Update seqlen_offsets in pool for each sequence
-                        let indices_vec: Vec<u32> = indices.to_vec1()?;
-                        for &idx in &indices_vec {
-                            pool.set_seqlen_offset(idx as usize, temp_cache.seqlen_offset);
-                        }
+                        pool.scatter_conv_state_with_host_indices(
+                            indices,
+                            metadata.state_indices_host(),
+                            &temp_cache.conv_state,
+                        )?;
+                        pool.scatter_recurrent_state_with_host_indices(
+                            indices,
+                            metadata.state_indices_host(),
+                            &temp_cache.ssm_state,
+                        )?;
                     } else {
-                        // Fallback: use internal cache
                         if let GraniteLayerCache::Mamba(mamba_cache) =
                             &mut internal_cache.caches[layer_idx]
                         {
-                            // Reset state at start of new sequence (prompt phase)
-                            if ctx.seqlen_offsets().first().copied() == Some(0) {
+                            if recurrent_batch_kind == RecurrentBatchKind::Prefill {
                                 mamba_cache.reset()?;
                             }
-                            x = block.forward(&x, mamba_cache)?;
+                            x = block.forward(&x, mamba_cache, recurrent_batch_kind)?;
                         }
                     }
                 }
@@ -2012,75 +2007,9 @@ impl GraniteMoeHybrid {
 }
 
 impl IsqModel for GraniteMoeHybrid {
-    fn get_layers(
-        &mut self,
-    ) -> (
-        Vec<(&mut Arc<dyn QuantMethod>, Option<usize>)>,
-        &dyn DeviceMapper,
-    ) {
-        let mut tensors = Vec::new();
-        tensors.push((&mut self.lm_head, None));
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            match layer {
-                DecoderLayer::Attention(block) => {
-                    tensors.push((&mut block.attn.q_proj, Some(i)));
-                    tensors.push((&mut block.attn.k_proj, Some(i)));
-                    tensors.push((&mut block.attn.v_proj, Some(i)));
-                    tensors.push((&mut block.attn.o_proj, Some(i)));
-                    tensors.extend(
-                        block
-                            .mlp
-                            .get_isq_layers()
-                            .into_iter()
-                            .map(|m| (m, Some(i)))
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                DecoderLayer::Mamba(block) => {
-                    // Mamba layers have MLP but no attention projections to quantize
-                    // The mamba in_proj/out_proj are candle_nn::Linear, not QuantMethod
-                    tensors.extend(
-                        block
-                            .mlp
-                            .get_isq_layers()
-                            .into_iter()
-                            .map(|m| (m, Some(i)))
-                            .collect::<Vec<_>>(),
-                    );
-                }
-            }
-        }
-        (tensors, &*self.mapper)
-    }
-
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         self.residual_tensors_m(uvb.pp("model"))
-    }
-
-    fn imatrix_names(&self) -> candle_core::Result<Vec<Option<String>>> {
-        let mut names = Vec::new();
-        // lm_head
-        names.push(None);
-        for (i, layer) in self.layers.iter().enumerate() {
-            match layer {
-                DecoderLayer::Attention(_) => {
-                    names.push(Some(format!("blk.{i}.attn_q.weight")));
-                    names.push(Some(format!("blk.{i}.attn_k.weight")));
-                    names.push(Some(format!("blk.{i}.attn_v.weight")));
-                    names.push(Some(format!("blk.{i}.attn_output.weight")));
-                    // GraniteMlp has input_linear and output_linear
-                    names.push(Some(format!("blk.{i}.ffn_input.weight")));
-                    names.push(Some(format!("blk.{i}.ffn_output.weight")));
-                }
-                DecoderLayer::Mamba(_) => {
-                    // Mamba layers only have MLP for ISQ
-                    names.push(Some(format!("blk.{i}.ffn_input.weight")));
-                    names.push(Some(format!("blk.{i}.ffn_output.weight")));
-                }
-            }
-        }
-        Ok(names)
     }
 }
 
@@ -2107,9 +2036,6 @@ impl NormalModel for GraniteMoeHybrid {
     }
     fn cache(&self) -> &crate::pipeline::EitherCache {
         &self.kv_cache
-    }
-    fn cache_mut(&mut self) -> &mut crate::pipeline::EitherCache {
-        &mut self.kv_cache
     }
     fn device(&self) -> &Device {
         &self.device

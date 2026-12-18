@@ -9,6 +9,8 @@
 mod args;
 mod commands;
 mod config;
+#[cfg(test)]
+mod docgen;
 mod ui;
 
 use anyhow::Result;
@@ -18,12 +20,19 @@ use clap_complete::generate;
 use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, Command};
 use commands::{
     run_bench, run_cache_delete, run_cache_list, run_doctor, run_from_config, run_interactive,
-    run_login, run_quantize, run_server, run_tune, BenchRunConfig,
+    run_login, run_quantize, run_server, run_tune, run_uninstall, run_update, run_uqff,
+    BenchRunConfig,
 };
 use mistralrs_core::{initialize_mistralrs_logging, LogVerbosity};
 
+// Tensor ops allocate fresh output buffers constantly; mimalloc removes the page-fault
+// churn that dominates small-model CPU inference with the system allocator.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    candle_core::utils::init_global_threadpool();
     let cli = Cli::parse();
     init_tracing(cli.global.verbose);
 
@@ -90,8 +99,20 @@ async fn main() -> Result<()> {
             run_quantize(model_type, cli.global).await?;
         }
 
+        Command::Uqff { command } => {
+            run_uqff(command, cli.global).await?;
+        }
+
         Command::FromConfig { file } => {
             run_from_config(file).await?;
+        }
+
+        Command::Update { tag } => {
+            run_update(tag)?;
+        }
+
+        Command::Uninstall { yes } => {
+            run_uninstall(yes)?;
         }
 
         Command::Doctor { json } => {

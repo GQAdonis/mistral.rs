@@ -38,6 +38,7 @@ impl ChatCompletionStreamer {
                     // payloads; skip them and wait for the next message.
                     Response::AgenticToolCallProgress { .. } => continue,
                     Response::AgenticToolApprovalRequired { .. } => continue,
+                    Response::BlockDenoisingProgress(_) => continue,
                     Response::File(_) => continue,
                     Response::ModelError(msg, _) => {
                         return Err(PyValueError::new_err(msg.to_string()));

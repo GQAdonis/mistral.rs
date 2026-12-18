@@ -49,13 +49,34 @@ pub const SYSTEM_DOCTOR_ROUTE: RouteInfo =
 pub const HEALTH_ROUTE: RouteInfo = RouteInfo::new("/health", "GET", RouteKind::MistralRs);
 pub const ROOT_ROUTE: RouteInfo = RouteInfo::new("/", "GET", RouteKind::MistralRs);
 pub const RE_ISQ_ROUTE: RouteInfo = RouteInfo::new("/re_isq", "POST", RouteKind::MistralRs);
+pub const CALIBRATION_START_ROUTE: RouteInfo =
+    RouteInfo::new("/calibration/start", "POST", RouteKind::MistralRs);
+pub const CALIBRATION_STATUS_ROUTE: RouteInfo =
+    RouteInfo::new("/calibration/status", "GET", RouteKind::MistralRs);
+pub const CALIBRATION_APPLY_ROUTE: RouteInfo =
+    RouteInfo::new("/calibration/apply", "POST", RouteKind::MistralRs);
 pub const IMAGE_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/images/generations", "POST", RouteKind::OpenAi);
-pub const FILES_ROUTE: RouteInfo = RouteInfo::new("/v1/files", "GET", RouteKind::OpenAi);
+pub const FILES_ROUTE: RouteInfo = RouteInfo::new("/v1/files", "GET, POST", RouteKind::OpenAi);
 pub const FILE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/files/{id}", "GET, DELETE", RouteKind::OpenAi);
 pub const FILE_CONTENT_ROUTE: RouteInfo =
     RouteInfo::new("/v1/files/{id}/content", "GET", RouteKind::OpenAi);
+pub const CONTAINER_FILES_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/containers/{container_id}/files",
+    "GET",
+    RouteKind::OpenAi,
+);
+pub const CONTAINER_FILE_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/containers/{container_id}/files/{file_id}",
+    "GET",
+    RouteKind::OpenAi,
+);
+pub const CONTAINER_FILE_CONTENT_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/containers/{container_id}/files/{file_id}/content",
+    "GET",
+    RouteKind::OpenAi,
+);
 pub const SPEECH_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/speech", "POST", RouteKind::OpenAi);
 pub const AGENT_APPROVAL_ROUTE: RouteInfo = RouteInfo::new(
@@ -64,6 +85,12 @@ pub const AGENT_APPROVAL_ROUTE: RouteInfo = RouteInfo::new(
     RouteKind::MistralRs,
 );
 pub const RESPONSES_ROUTE: RouteInfo = RouteInfo::new("/v1/responses", "POST", RouteKind::OpenAi);
+pub const SKILLS_ROUTE: RouteInfo = RouteInfo::new("/v1/skills", "GET, POST", RouteKind::OpenAi);
+pub const SKILL_VERSIONS_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/skills/{skill_id}/versions",
+    "GET, POST",
+    RouteKind::OpenAi,
+);
 pub const RESPONSE_ROUTE: RouteInfo = RouteInfo::new(
     "/v1/responses/{response_id}",
     "GET, DELETE",
@@ -92,6 +119,8 @@ pub const MISTRALRS_API_ROUTES: &[RouteInfo] = &[
     SYSTEM_DOCTOR_ROUTE,
     CHAT_COMPLETIONS_ROUTE,
     RESPONSES_ROUTE,
+    SKILLS_ROUTE,
+    SKILL_VERSIONS_ROUTE,
     RESPONSE_ROUTE,
     CANCEL_RESPONSE_ROUTE,
     ANTHROPIC_MESSAGES_ROUTE,
@@ -106,6 +135,9 @@ pub const MISTRALRS_API_ROUTES: &[RouteInfo] = &[
     SESSION_ROUTE,
     AGENT_APPROVAL_ROUTE,
     RE_ISQ_ROUTE,
+    CALIBRATION_START_ROUTE,
+    CALIBRATION_STATUS_ROUTE,
+    CALIBRATION_APPLY_ROUTE,
 ];
 
 #[cfg(feature = "swagger-ui")]

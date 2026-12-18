@@ -1,8 +1,7 @@
 use std::{
-    borrow::Cow,
     fmt::Debug,
     num::NonZeroUsize,
-    sync::{atomic::AtomicUsize, Arc, Condvar, Mutex, MutexGuard},
+    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard},
 };
 
 use blockwise_fp8::blockwise_fp8_linear_b;
@@ -32,8 +31,9 @@ mod gguf;
 mod gptq;
 mod hqq;
 mod imatrix;
+mod isq_executor;
 mod lora;
-#[cfg(all(feature = "cuda", feature = "cutile"))]
+#[cfg(feature = "cuda")]
 pub mod moe;
 mod mxfp4;
 mod pending_layer;
@@ -42,13 +42,24 @@ pub mod rotary;
 pub mod safetensors;
 mod scalar_fp8;
 mod unquantized;
+mod uqff;
 mod utils;
 mod vector_fp8;
 
 use gptq::gptq_linear;
 use lora::merge_lora_weights;
 use regex::Regex;
-pub use safetensors::{Shard, ShardedSafeTensors, ShardedVarBuilder};
+pub use safetensors::{Shard, ShardedSafeTensors};
+pub use uqff::{
+    build_output_report_from_layers, build_uqff_report, build_uqff_report_from_artifacts,
+    inspect_uqff_artifacts, inspect_uqff_path, stored_type_from_tensors, uqff_version_tensors,
+    verify_uqff_artifacts, verify_uqff_path, write_uqff_report, QuantizationIssue,
+    QuantizationReport, ShardedVarBuilder, TrackedModule, Tracker, UqffArtifactFile,
+    UqffArtifactGroup, UqffArtifacts, UqffExpertKeys, UqffFallbackReport, UqffGeneratedBy,
+    UqffInspection, UqffLayerReport, UqffMetadataSummary, UqffOutputReport, UqffReader, UqffReport,
+    UqffReportOptions, UqffTensor, UqffTensorSummary, UqffVerifyOptions, UqffVerifyResult,
+    UQFF_REPORT_JSON, UQFF_VERSION_MAJOR, UQFF_VERSION_MINOR, UQFF_VERSION_PATCH,
+};
 
 #[cfg(feature = "metal")]
 pub use afq::ops::{
@@ -62,8 +73,8 @@ pub use blockwise_fp8::{
 };
 pub use distributed::{
     layers::{
-        compute_kv_shard, compute_n_kv_groups, ColumnParallelLayer, FusedExperts, PackedExperts,
-        ReplicatedLayer, RowParallelLayer,
+        compute_kv_shard, compute_n_kv_groups, validate_tp_head_layout, ColumnParallelLayer,
+        PreQuantizedExperts, ReplicatedLayer, RowParallelLayer,
     },
     socket::{Client, Server},
     BarrierLike, Comm, Id, RingConfig, SumAllReduce,
@@ -74,6 +85,7 @@ pub use fp8::FP8Linear;
 #[cfg(feature = "cuda")]
 pub use gemv::gemv;
 pub use gemv::{should_use_gemv, GEMV_CONTROLLER};
+pub use gguf::cpu::cpu_indexed_moe_forward;
 #[cfg(feature = "cuda")]
 pub use gguf::cuda::{
     grouped_moe_gemm_prequantized, indexed_moe_fused_decode, moe_dispatch_build,
@@ -89,12 +101,17 @@ pub use gguf::GgufMatMul;
 pub use gptq::GptqLayer;
 pub use hqq::{HqqAxis, HqqBits, HqqConfig, HqqLayer};
 pub use imatrix::{CollectedImatrixData, ImatrixLayerStats};
+pub use isq_executor::{
+    conservative_plan, elem_count, estimate_output_bytes, ggml_output_bytes, plan_weight_isq,
+    tensor_bytes, IsqConsumer, IsqExecutor, IsqExecutorConfig, IsqJobOutput, IsqKernelKind,
+    IsqPlanParams, IsqRequest, IsqResourceEstimate,
+};
 pub use lora::{
     clear_applied_loras, get_applied_loras, linear_no_bias_static_lora, push_applied_lora,
     LoraAdapter, LoraConfig, StaticLoraConfig, MULTI_LORA_DELIMITER,
 };
 pub use mxfp4::MXFP4Layer;
-pub use pending_layer::PendingIsqLayer;
+pub use pending_layer::{pending_isq_channel, PendingIsqLayer};
 pub use pertensor_fp8::PerTensorFP8Linear;
 pub use unquantized::UnquantLinear;
 pub use utils::flash_attn_sinks_metal;
@@ -103,65 +120,18 @@ pub use utils::flash_attn_sinks_varlen_metal;
 pub use utils::gptoss_swiglu_fused;
 #[cfg(feature = "cuda")]
 pub use utils::gptoss_swiglu_interleaved;
-pub use utils::isq::apply_immediate_isq;
+pub use utils::isq::{
+    apply_immediate_isq, apply_immediate_isq_sharded, apply_immediate_isq_with_key,
+    quantize_expert_stack, requantize_tracked, RequantizeHandles,
+};
 pub use utils::softcap;
 pub use utils::softmax_with_sinks;
 pub use utils::{fused_glu, GluActivationType};
-pub use utils::{log, BitWiseOp, CumSumOp, LeftshiftOp, NonZeroOp, SortOp, UQFF_QUANT_TYPE_OFFSET};
+pub use utils::{log, BitWiseOp, CumSumOp, LeftshiftOp, NonZeroOp, SortOp};
 pub use vector_fp8::{fp8_vector_dequantize, fp8_vector_quantize};
 
 use candle_nn::{Conv1d, Conv2d, Linear, Module};
 use serde::{Deserialize, Deserializer, Serialize};
-
-/// Limits outstanding async ISQ jobs to prevent unbounded memory growth.
-///
-/// Without backpressure, MoE models (e.g. Gemma4 with 128 experts × 30 layers)
-/// queue BF16 tensor data in the rayon pool faster than the pool can quantize,
-/// causing OOM on memory-constrained systems like macOS Metal with unified memory.
-pub struct IsqBackpressure {
-    count: Mutex<usize>,
-    cvar: Condvar,
-    max: usize,
-}
-
-impl IsqBackpressure {
-    pub fn new(max: usize) -> Self {
-        Self {
-            count: Mutex::new(0),
-            cvar: Condvar::new(),
-            max,
-        }
-    }
-
-    /// Block until a slot is available, then increment the outstanding count.
-    pub fn acquire(&self) {
-        let mut count = self.count.lock().expect("ISQ backpressure lock poisoned");
-        while *count >= self.max {
-            count = self
-                .cvar
-                .wait(count)
-                .expect("ISQ backpressure lock poisoned");
-        }
-        *count += 1;
-    }
-
-    /// Decrement the outstanding count and wake a blocked loader thread.
-    pub fn release(&self) {
-        let mut count = self.count.lock().expect("ISQ backpressure lock poisoned");
-        *count = count.saturating_sub(1);
-        self.cvar.notify_one();
-    }
-}
-
-impl Debug for IsqBackpressure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self.count.lock().map(|c| *c).unwrap_or(0);
-        f.debug_struct("IsqBackpressure")
-            .field("outstanding", &count)
-            .field("max", &self.max)
-            .finish()
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct ImmediateIsqParams {
@@ -169,24 +139,59 @@ pub struct ImmediateIsqParams {
     pub ty: Option<IsqType>,
     pub predicates: Vec<Regex>,
     pub overrides: Vec<ImmediateIsqOverride>,
-    /// Thread pool for parallel immediate ISQ on discrete GPUs.
-    /// When `Some`, `apply_immediate_isq` will spawn quantization tasks
-    /// on this pool and return `PendingIsqLayer` wrappers.
-    pub pool: Option<Arc<rayon::ThreadPool>>,
-    /// Backpressure to limit outstanding async ISQ jobs.
-    pub backpressure: Arc<IsqBackpressure>,
+    pub executor: IsqExecutor,
+    pub capture: IsqCaptureMode,
+}
+
+/// Whether load-time ISQ quantizes layers or captures them unquantized for later quantization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IsqCaptureMode {
+    /// Quantize matching layers as they load.
+    #[default]
+    Immediate,
+    /// Capture every layer unquantized (UQFF serialization needs all of them).
+    CaptureAll,
+    /// Capture matching layers unquantized for deferred quantization (e.g. calibration).
+    CaptureMatches,
 }
 
 #[derive(Clone, Debug)]
 pub struct ImmediateIsqOverride {
-    pub predicate: Regex,
+    pub predicate: Option<Regex>,
+    /// Decoder layer index range, matched via the `layers.N` segment of the weight prefix.
+    pub layer_range: Option<std::ops::Range<usize>>,
     pub ty: Option<IsqType>,
     pub device: Option<Device>,
 }
 
+impl ImmediateIsqOverride {
+    fn matches(&self, prefix: &str) -> bool {
+        if let Some(predicate) = &self.predicate {
+            if predicate.is_match(prefix) {
+                return true;
+            }
+        }
+        if let Some(range) = &self.layer_range {
+            if let Some(index) = layer_index_from_prefix(prefix) {
+                return range.contains(&index);
+            }
+        }
+        false
+    }
+}
+
+static LAYER_INDEX_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+/// Extract the decoder layer index from a weight prefix like `model.layers.12.self_attn.q_proj`.
+pub fn layer_index_from_prefix(prefix: &str) -> Option<usize> {
+    let regex = LAYER_INDEX_REGEX
+        .get_or_init(|| Regex::new(r"(?:^|\.)(?:layers|h)\.(\d+)(?:\.|$)").expect("valid regex"));
+    regex.captures(prefix)?.get(1)?.as_str().parse().ok()
+}
+
 #[derive(Clone, Debug)]
 pub struct ImmediateIsqMatch {
-    pub ty: IsqType,
+    pub ty: Option<IsqType>,
     pub device: Option<Device>,
 }
 
@@ -194,38 +199,41 @@ thread_local! {
     static ENGINE_IMMEDIATE_ISQ: std::cell::RefCell<Option<ImmediateIsqParams>> = const { std::cell::RefCell::new(None) } ;
 }
 
-pub fn set_immediate_isq(isq: Option<IsqType>, predicates: Vec<Regex>) {
-    let (pool, _) = create_isq_thread_pool(isq);
-    set_immediate_isq_with_pool(isq, predicates, Vec::new(), pool);
+pub fn set_immediate_isq(isq: Option<IsqType>, predicates: Vec<Regex>, capture: IsqCaptureMode) {
+    let (executor, _) = create_isq_executor(IsqExecutorConfig::new(isq));
+    set_immediate_isq_with_executor(isq, predicates, Vec::new(), capture, executor);
 }
 
-pub fn set_immediate_isq_with_pool(
+pub fn set_immediate_isq_with_executor(
     isq: Option<IsqType>,
     predicates: Vec<Regex>,
     overrides: Vec<ImmediateIsqOverride>,
-    pool: rayon::ThreadPool,
+    capture: IsqCaptureMode,
+    executor: IsqExecutor,
 ) {
-    // Allow pool threads + 1 outstanding jobs: enough for pipeline overlap
-    // (load next tensor while pool quantizes current) without unbounded growth.
-    let max_outstanding = pool.current_num_threads() + 1;
     ENGINE_IMMEDIATE_ISQ.with(|cell| {
         *cell.borrow_mut() = Some(ImmediateIsqParams {
             guard: QuantizeOntoGuard::new(),
             ty: isq,
             predicates,
             overrides,
-            backpressure: Arc::new(IsqBackpressure::new(max_outstanding)),
-            pool: Some(Arc::new(pool)),
+            executor,
+            capture,
         });
     });
 }
 
-/// Create a rayon thread pool for parallel immediate ISQ.
-/// Returns `(pool, num_threads)` so callers can log the thread count.
-///
-/// Thread count is based on the quantization type:
-/// - GGML types (Q2K-Q8K) and F8E4M3: `rayon::current_num_threads()` (CPU quantization)
-/// - HQQ/AFQ: 1 thread (GPU quantization, serialized by `QuantizeOntoGuard`)
+#[cfg(target_os = "macos")]
+unsafe fn set_isq_thread_affinity() {
+    use libc::{pthread_set_qos_class_self_np, qos_class_t::QOS_CLASS_USER_INTERACTIVE};
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
+#[cfg(not(target_os = "macos"))]
+unsafe fn set_isq_thread_affinity() {}
+
+/// Legacy Rayon pool helper for callers that still need raw pool semantics.
+/// New ISQ scheduling should use `create_isq_executor`.
 pub fn create_isq_thread_pool(ty: Option<IsqType>) -> (rayon::ThreadPool, usize) {
     let num_threads = if std::env::var("MISTRALRS_ISQ_SINGLETHREAD").is_ok() {
         1
@@ -239,9 +247,18 @@ pub fn create_isq_thread_pool(ty: Option<IsqType>) -> (rayon::ThreadPool, usize)
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
+        .start_handler(|_| unsafe {
+            set_isq_thread_affinity();
+        })
         .build()
         .expect("Failed to create ISQ thread pool");
     (pool, num_threads)
+}
+
+pub fn create_isq_executor(config: IsqExecutorConfig) -> (IsqExecutor, usize) {
+    let executor = IsqExecutor::new(config);
+    let num_threads = executor.worker_threads();
+    (executor, num_threads)
 }
 
 pub fn get_immediate_isq() -> Option<ImmediateIsqParams> {
@@ -266,12 +283,32 @@ pub fn immediate_isq_match(vb: &ShardedVarBuilder) -> Option<ImmediateIsqMatch> 
 }
 
 fn resolve_immediate_isq(params: &ImmediateIsqParams, prefix: &str) -> Option<ImmediateIsqMatch> {
+    if params.capture == IsqCaptureMode::CaptureAll {
+        // Capture everything; topology overrides still pin per-layer ty/device.
+        if let Some(override_hit) = params
+            .overrides
+            .iter()
+            .find(|override_entry| override_entry.matches(prefix))
+        {
+            return Some(ImmediateIsqMatch {
+                ty: override_hit.ty.or(params.ty),
+                device: override_hit.device.clone(),
+            });
+        }
+        return Some(ImmediateIsqMatch {
+            ty: None,
+            device: None,
+        });
+    }
+
     if let Some(override_hit) = params
         .overrides
         .iter()
-        .find(|override_pred| override_pred.predicate.is_match(prefix))
+        .find(|override_entry| override_entry.matches(prefix))
     {
-        if let Some(ty) = override_hit.ty.or(params.ty) {
+        let ty = override_hit.ty.or(params.ty);
+        // Device-only overrides still need a match so the layer gets relocated
+        if ty.is_some() || override_hit.device.is_some() {
             return Some(ImmediateIsqMatch {
                 ty,
                 device: override_hit.device.clone(),
@@ -286,7 +323,10 @@ fn resolve_immediate_isq(params: &ImmediateIsqParams, prefix: &str) -> Option<Im
             .iter()
             .any(|predicate| predicate.is_match(prefix))
         {
-            return Some(ImmediateIsqMatch { ty, device: None });
+            return Some(ImmediateIsqMatch {
+                ty: Some(ty),
+                device: None,
+            });
         }
     }
 
@@ -764,6 +804,42 @@ impl IsqType {
         }
     }
 
+    /// Only the K-quant formats consume importance weights; the rest quantize without them.
+    pub fn supports_imatrix(self) -> bool {
+        matches!(
+            self,
+            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K
+        )
+    }
+
+    pub fn supports_uqff(self) -> bool {
+        matches!(
+            self,
+            Self::Q2K
+                | Self::Q3K
+                | Self::Q4K
+                | Self::Q4_0
+                | Self::Q4_1
+                | Self::Q5K
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Q6K
+                | Self::Q8K
+                | Self::Q8_0
+                | Self::Q8_1
+                | Self::HQQ4
+                | Self::HQQ8
+                | Self::F8E4M3
+                | Self::AFQ2
+                | Self::AFQ3
+                | Self::AFQ4
+                | Self::AFQ6
+                | Self::AFQ8
+                | Self::F8Q8
+                | Self::MXFP4
+        )
+    }
+
     pub fn get_max_isq_cpu_threads(&self) -> Option<NonZeroUsize> {
         match self {
             /*IsqType::HQQ1 | IsqType::HQQ2 | IsqType::HQQ3 | */
@@ -860,7 +936,7 @@ impl TryFrom<GgmlDType> for IsqType {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QuantizedSerdeType {
     Gguf = 0,
     Unquant = 1,
@@ -869,6 +945,79 @@ pub enum QuantizedSerdeType {
     Afq = 4,
     F8Q8 = 5,
     Mxfp4 = 6,
+}
+
+impl QuantizedSerdeType {
+    pub const ALL: [Self; 7] = [
+        Self::Gguf,
+        Self::Unquant,
+        Self::Hqq,
+        Self::Fp8,
+        Self::Afq,
+        Self::F8Q8,
+        Self::Mxfp4,
+    ];
+
+    pub fn stored_label(self, quant_group: &str) -> String {
+        match self {
+            Self::Gguf => {
+                if quant_group.starts_with('q') {
+                    quant_group.to_string()
+                } else {
+                    "gguf".to_string()
+                }
+            }
+            Self::Unquant => "unquant".to_string(),
+            Self::Hqq => {
+                if quant_group.starts_with("hqq") {
+                    quant_group.to_string()
+                } else {
+                    "hqq".to_string()
+                }
+            }
+            Self::Fp8 => "fp8".to_string(),
+            Self::Afq => {
+                if quant_group.starts_with("afq") {
+                    quant_group.to_string()
+                } else {
+                    "afq".to_string()
+                }
+            }
+            Self::F8Q8 => "f8q8".to_string(),
+            Self::Mxfp4 => "mxfp4".to_string(),
+        }
+    }
+
+    pub(crate) fn inspect_uqff_header(
+        self,
+        layer: &uqff::UqffLayerHeaderView<'_>,
+    ) -> Option<uqff::UqffHeaderMatch> {
+        match self {
+            Self::Gguf => GgufMatMul::inspect_uqff_header(layer),
+            Self::Unquant => UnquantLinear::inspect_uqff_header(layer),
+            Self::Hqq => HqqLayer::inspect_uqff_header(layer),
+            Self::Fp8 => FP8Linear::inspect_uqff_header(layer),
+            Self::Afq => AfqLayer::inspect_uqff_header(layer),
+            Self::F8Q8 => F8Q8Linear::inspect_uqff_header(layer),
+            Self::Mxfp4 => MXFP4Layer::inspect_uqff_header(layer),
+        }
+    }
+
+    pub(crate) fn stored_label_from_uqff_tensors(
+        self,
+        tensors: &[uqff::UqffTensor],
+        prefix: &str,
+    ) -> Result<String> {
+        match self {
+            Self::Gguf => GgufMatMul::stored_label_from_uqff_tensors(tensors, prefix),
+            Self::Unquant => UnquantLinear::stored_label_from_uqff_tensors(tensors, prefix),
+            Self::Hqq => HqqLayer::stored_label_from_uqff_tensors(tensors, prefix),
+            Self::Fp8 => FP8Linear::stored_label_from_uqff_tensors(tensors, prefix),
+            Self::Afq => AfqLayer::stored_label_from_uqff_tensors(tensors, prefix),
+            Self::F8Q8 => F8Q8Linear::stored_label_from_uqff_tensors(tensors, prefix),
+            Self::Mxfp4 => MXFP4Layer::stored_label_from_uqff_tensors(tensors, prefix),
+        }
+    }
 }
 
 impl TryFrom<usize> for QuantizedSerdeType {
@@ -892,33 +1041,34 @@ pub trait QuantizedSerde {
     fn isq_serde_supported(&self) -> bool {
         false
     }
-    fn serialize(&self) -> Result<Cow<'_, [u8]>> {
-        candle_core::bail!("`QuantizedSerde::serialize` is not supported.")
+    fn serialize_uqff(&self, _prefix: &str, ty: IsqType) -> Result<Vec<UqffTensor>> {
+        candle_core::bail!(
+            "`{}` does not support UQFF serialization for {ty}.",
+            self.name()
+        )
     }
-    fn deserialize(
-        _data: Cow<[u8]>,
+    fn deserialize_uqff(
+        _reader: &UqffReader,
+        _prefix: &str,
         _device: &Device,
-        _comm: &Arc<crate::Comm>,
-        _guard: QuantizeOntoGuard,
+        _shard: Shard,
     ) -> Result<Arc<dyn QuantMethod>>
     where
         Self: Sized,
     {
-        candle_core::bail!("`QuantizedSerde::deserialize` is not supported.")
+        candle_core::bail!(
+            "`{}` does not support UQFF deserialization.",
+            std::any::type_name::<Self>()
+        )
     }
-    fn deserialize_ext_bias(
-        _data: Cow<[u8]>,
-        _device: &Device,
-        _guard: QuantizeOntoGuard,
-    ) -> Result<(Arc<dyn QuantMethod>, Option<Tensor>)>
+    fn isq_type_from_uqff(_reader: &UqffReader, _prefix: &str) -> Result<IsqType>
     where
         Self: Sized,
     {
-        candle_core::bail!("`QuantizedSerde::deserialize_ext_bias` is not supported.")
-    }
-    /// NOT meant for external calling
-    fn serialize_with_bias(&self, _bias: Option<Tensor>) -> Result<Cow<'_, [u8]>> {
-        candle_core::bail!("`QuantizedSerde::serialize_with_bias` is not supported.")
+        candle_core::bail!(
+            "`{}` does not support UQFF type detection.",
+            std::any::type_name::<Self>()
+        )
     }
 }
 
@@ -927,6 +1077,9 @@ pub trait QuantizedSerde {
 #[allow(unused)]
 pub struct QuantizeOntoGuard {
     pub inner: Arc<Mutex<()>>,
+    module_key: Option<Arc<str>>,
+    report: Option<QuantizationReport>,
+    requested: Option<Arc<str>>,
 }
 
 /// Real (for Metal) and Fake (for CUDA)
@@ -945,7 +1098,37 @@ impl QuantizeOntoGuard {
     pub fn new() -> Self {
         QuantizeOntoGuard {
             inner: Arc::new(Mutex::new(())),
+            module_key: None,
+            report: None,
+            requested: None,
         }
+    }
+
+    pub fn with_module_key(mut self, module_key: impl Into<String>) -> Self {
+        self.module_key = Some(Arc::<str>::from(module_key.into()));
+        self
+    }
+
+    pub fn module_key(&self) -> Option<&str> {
+        self.module_key.as_deref()
+    }
+
+    pub fn with_report(mut self, report: QuantizationReport) -> Self {
+        self.report = Some(report);
+        self
+    }
+
+    pub fn with_requested(mut self, requested: impl Into<String>) -> Self {
+        self.requested = Some(Arc::<str>::from(requested.into()));
+        self
+    }
+
+    pub fn report(&self) -> Option<&QuantizationReport> {
+        self.report.as_ref()
+    }
+
+    pub fn requested(&self) -> Option<&str> {
+        self.requested.as_deref()
     }
 
     /// Acquire the quantize drop guard to protect the critical section.
@@ -1028,15 +1211,14 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
     }
 
     /// Get the underlying QTensor if this is a GGUF quantized layer.
-    /// Used for direct kernel access in the grouped MoE prefill path.
-    #[cfg(feature = "cuda")]
-    fn get_qtensor(&self) -> Option<&candle_core::quantized::QTensor> {
+    /// Used for direct kernel access in grouped MoE prefill and CPU fused GEMV paths.
+    fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
         None
     }
 
     /// If this is an AFQ layer, return its (w_q, scales, biases, bits, group_size).
     /// Used by Metal fused QKV / gate-up paths.
-    fn afq_inner(&self) -> Option<crate::afq::AfqInner<'_>> {
+    fn afq_inner(&self) -> Option<crate::afq::AfqInner> {
         None
     }
 
@@ -1045,6 +1227,8 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
 
     /// Weight dtype and device
     fn dtype_and_device(&self) -> (DType, Device);
+
+    fn plan_isq(&self, request: &IsqRequest) -> Result<IsqPlanParams>;
 
     /// Add a delta weight from LoRA to the weights. This should be prescaled with alpha.
     fn add_delta_w(&self, delta: &Tensor) -> Result<Arc<dyn QuantMethod>>;
@@ -1068,7 +1252,7 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
     }
 
     /// Begin tracking stats into an ImatrixLayerStats
-    fn begin_track_stats(&mut self) -> Result<()> {
+    fn begin_track_stats(&self) -> Result<()> {
         candle_core::bail!("`{}` does not support tracking stats.", self.name())
     }
 
@@ -1077,11 +1261,22 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
         candle_core::bail!("`{}` does not support tracking stats.", self.name())
     }
 
+    /// (forward calls, token rows) accumulated by stats tracking, if enabled.
+    fn stats_snapshot(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Feed routed activations for per-expert stats; called by the owning MoE block, which alone
+    /// knows the token-to-expert pairing. No-op unless routed tracking is enabled.
+    fn process_routed_stats(&self, _x: &Tensor, _ids: &Tensor) -> Result<()> {
+        Ok(())
+    }
+
     fn is_distributed(&self) -> Option<DistributedKind> {
         None
     }
 
-    fn dummy_info(&self) -> Option<&DummyLayerInfo> {
+    fn dummy_info(&self) -> Option<DummyLayerInfo> {
         None
     }
 }
@@ -1099,6 +1294,9 @@ pub fn try_fused_quantized_gate_up(
     up: &dyn QuantMethod,
     activation: GluActivationType,
 ) -> Result<Option<Tensor>> {
+    if !xs.device().is_cuda() {
+        return Ok(None);
+    }
     if gate.has_bias() || up.has_bias() {
         return Ok(None);
     }
@@ -1112,7 +1310,10 @@ pub fn try_fused_quantized_gate_up(
     let Some(up_q) = up.get_qtensor() else {
         return Ok(None);
     };
-    if gate_q.dtype() != GgmlDType::Q8_0 || up_q.dtype() != GgmlDType::Q8_0 {
+    if gate_q.dtype() != up_q.dtype() {
+        return Ok(None);
+    }
+    if !gguf::fast_mmvq::supports_fused_glu(xs.dtype(), gate_q.dtype()) {
         return Ok(None);
     }
     if gate_q.shape() != up_q.shape() {
@@ -1132,8 +1333,31 @@ pub fn try_fused_quantized_gate_up(
     }
 
     Ok(Some(gguf::fast_mmvq::fused_glu(
-        gate_q, up_q, xs, activation,
+        &gate_q, &up_q, xs, activation,
     )?))
+}
+
+/// CPU fused m==1 matmuls sharing one lhs: one input quantization + one parallel region
+/// (aarch64 repacked GEMV). Returns None when any weight is unsupported.
+pub fn try_fused_gemv_shared_lhs_cpu(
+    xs: &Tensor,
+    ws: &[&dyn QuantMethod],
+) -> Result<Option<Vec<Tensor>>> {
+    if !xs.device().is_cpu() || xs.dtype() != DType::F32 {
+        return Ok(None);
+    }
+    if ws.iter().any(|w| w.has_bias()) {
+        return Ok(None);
+    }
+    let mut qs = Vec::with_capacity(ws.len());
+    for w in ws {
+        let Some(q) = w.get_qtensor() else {
+            return Ok(None);
+        };
+        qs.push(q);
+    }
+    let refs: Vec<&candle_core::quantized::QTensor> = qs.iter().map(|a| a.as_ref()).collect();
+    candle_core::quantized::QTensor::gemv_fused_shared_lhs(&refs, xs)
 }
 
 #[cfg(feature = "cuda")]
@@ -1143,6 +1367,9 @@ pub fn try_fused_quantized_qkv(
     k: &dyn QuantMethod,
     v: &dyn QuantMethod,
 ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    if !xs.device().is_cuda() {
+        return Ok(None);
+    }
     if q.has_bias() || k.has_bias() || v.has_bias() {
         return Ok(None);
     }
@@ -1178,7 +1405,7 @@ pub fn try_fused_quantized_qkv(
         return Ok(None);
     }
 
-    Ok(Some(gguf::fast_mmvq::fused_qkv(q_q, k_q, v_q, xs)?))
+    Ok(Some(gguf::fast_mmvq::fused_qkv(&q_q, &k_q, &v_q, xs)?))
 }
 
 /// Metal fused gate+up: single Metal kernel that does both matmuls with shared
@@ -1546,12 +1773,22 @@ pub fn linear_no_bias(
     vb: ShardedVarBuilder,
 ) -> Result<Arc<dyn QuantMethod>> {
     let base_vb = vb.clone();
+    if config.is_none() {
+        if let Some(reader) = base_vb.uqff_reader() {
+            if let Some(layer) =
+                reader.load_linear(&base_vb.prefix(), base_vb.device(), Shard::default())?
+            {
+                return Ok(layer);
+            }
+        }
+    }
     let vb = if should_apply_immediate_isq(&vb) {
         vb.set_device(Device::Cpu)
     } else {
         vb
     };
 
+    let mut lora_merged = false;
     let layer = if let Some(quant_conf) = &config {
         match quant_conf {
             QuantizedConfig::GptqAwq { .. } => gptq_linear(in_dim, out_dim, quant_conf, vb)?,
@@ -1591,7 +1828,9 @@ pub fn linear_no_bias(
             make_dummy_or_error("linear_no_bias", &vb, &["weight"])?
         } else {
             let weight = vb.get_with_hints((out_dim, in_dim), "weight", Default::default())?;
-            let weight = merge_lora_weights(&vb, weight, in_dim, out_dim, Default::default())?;
+            let (weight, merged) =
+                merge_lora_weights(&vb, weight, in_dim, out_dim, Default::default())?;
+            lora_merged = merged;
 
             let layer = <UnquantLinear as QuantMethod>::new(QuantMethodConfig::Unquantized(
                 Linear::new(weight, None),
@@ -1599,7 +1838,13 @@ pub fn linear_no_bias(
             Arc::new(layer) as Arc<dyn QuantMethod>
         }
     };
-    apply_immediate_isq(layer, base_vb)
+    // merged weights diverge from the source checkpoint; no shard means no from-source requant
+    let tracked_shard = if lora_merged {
+        None
+    } else {
+        Some(Shard::default())
+    };
+    apply_immediate_isq_sharded(layer, base_vb, tracked_shard)
 }
 
 pub fn linear(
@@ -1609,12 +1854,22 @@ pub fn linear(
     vb: ShardedVarBuilder,
 ) -> Result<Arc<dyn QuantMethod>> {
     let base_vb = vb.clone();
+    if config.is_none() {
+        if let Some(reader) = base_vb.uqff_reader() {
+            if let Some(layer) =
+                reader.load_linear(&base_vb.prefix(), base_vb.device(), Shard::default())?
+            {
+                return Ok(layer);
+            }
+        }
+    }
     let vb = if should_apply_immediate_isq(&vb) {
         vb.set_device(Device::Cpu)
     } else {
         vb
     };
 
+    let mut lora_merged = false;
     let layer = if let Some(quant_conf) = &config {
         match quant_conf {
             QuantizedConfig::GptqAwq { .. } => gptq_linear(in_dim, out_dim, quant_conf, vb)?,
@@ -1654,7 +1909,9 @@ pub fn linear(
             make_dummy_or_error("linear", &vb, &["weight", "bias"])?
         } else {
             let weight = vb.get_with_hints((out_dim, in_dim), "weight", Default::default())?;
-            let weight = merge_lora_weights(&vb, weight, in_dim, out_dim, Default::default())?;
+            let (weight, merged) =
+                merge_lora_weights(&vb, weight, in_dim, out_dim, Default::default())?;
+            lora_merged = merged;
             let bias = vb.get_with_hints((out_dim,), "bias", Default::default())?;
 
             let layer = <UnquantLinear as QuantMethod>::new(QuantMethodConfig::Unquantized(
@@ -1663,7 +1920,13 @@ pub fn linear(
             Arc::new(layer) as Arc<dyn QuantMethod>
         }
     };
-    apply_immediate_isq(layer, base_vb)
+    // merged weights diverge from the source checkpoint; no shard means no from-source requant
+    let tracked_shard = if lora_merged {
+        None
+    } else {
+        Some(Shard::default())
+    };
+    apply_immediate_isq_sharded(layer, base_vb, tracked_shard)
 }
 
 pub fn linear_b(
@@ -1698,7 +1961,7 @@ mod tests {
             )
         });
         ShardedSafeTensors::wrap_with_dummy_regexes(
-            Box::new(backend),
+            backend,
             DType::F32,
             Device::Cpu,
             make_dummy_regexes,

@@ -2,7 +2,6 @@ use std::any::Any;
 use std::sync::Arc;
 
 use candle_core::{Result, Tensor};
-use parking_lot::Mutex;
 use rand_isaac::Isaac64Rng;
 
 use crate::pipeline::sampling::{finish_or_add_toks_to_seq, sample_sequence};
@@ -50,7 +49,7 @@ pub async fn try_sample_speculative_causal_gen<P, C>(
     logits: &[Tensor],
     prefix_cacher: &mut PrefixCacheManagerV2,
     disable_eos_stop: bool,
-    rng: Arc<Mutex<Isaac64Rng>>,
+    rng: Arc<std::sync::Mutex<Isaac64Rng>>,
     cache: &C,
 ) -> Result<bool>
 where
@@ -134,7 +133,7 @@ async fn bootstrap_staged_batch<P, C>(
     logits: &[Tensor],
     prefix_cacher: &mut PrefixCacheManagerV2,
     disable_eos_stop: bool,
-    rng: Arc<Mutex<Isaac64Rng>>,
+    rng: Arc<std::sync::Mutex<Isaac64Rng>>,
     cache: &C,
 ) -> Result<()>
 where
@@ -161,6 +160,9 @@ where
             logits.clone(),
             seq,
             return_logprobs,
+            eos_tok,
+            general_metadata.llg_factory.clone(),
+            general_metadata.max_seq_len,
             rng.clone(),
             use_async_pool,
             false,
@@ -197,7 +199,7 @@ async fn verify_staged_batch<P, C>(
     staged_len: usize,
     prefix_cacher: &mut PrefixCacheManagerV2,
     disable_eos_stop: bool,
-    rng: Arc<Mutex<Isaac64Rng>>,
+    rng: Arc<std::sync::Mutex<Isaac64Rng>>,
     cache: &C,
 ) -> Result<()>
 where
@@ -247,6 +249,11 @@ where
         outcomes.push(Some(outcome));
     }
     cache.finish_verification_batch(&mut cache_guards, seqs, &cache_outcomes)?;
+    for (seq, outcome) in seqs.iter_mut().zip(outcomes.iter()) {
+        if let Some(outcome) = outcome {
+            seq.set_num_computed_tokens(outcome.keep_len);
+        }
+    }
 
     let mut active_indices = Vec::new();
     let mut sampled_tokens = Vec::new();
@@ -285,7 +292,7 @@ fn propose_and_stage_batch<P, C>(
     sampled_tokens: &[u32],
     base_lens: &[usize],
     hidden_rows: &[(usize, usize)],
-    rng: Arc<Mutex<Isaac64Rng>>,
+    rng: Arc<std::sync::Mutex<Isaac64Rng>>,
     cache: &C,
 ) -> Result<()>
 where

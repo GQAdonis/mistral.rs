@@ -1,5 +1,4 @@
-use std::sync::Arc;
-use parking_lot::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use candle_core::Tensor;
 
@@ -27,7 +26,7 @@ impl EitherCache {
     /// Panics otherwise!
     pub fn normal(&self) -> MutexGuard<'_, NormalCache> {
         match self {
-            Self::Normal(normal) => normal.lock(),
+            Self::Normal(normal) => normal.lock().unwrap(),
             Self::Full(_) => panic!("Got full cache, expected normal cache."),
             Self::Hybrid(_) => panic!("Got hybrid cache, expected normal cache."),
         }
@@ -36,7 +35,7 @@ impl EitherCache {
     /// Panics otherwise!
     pub fn hybrid(&self) -> MutexGuard<'_, HybridCache> {
         match self {
-            Self::Hybrid(hybrid) => hybrid.lock(),
+            Self::Hybrid(hybrid) => hybrid.lock().unwrap(),
             Self::Normal(_) => panic!("Got normal cache, expected hybrid cache."),
             Self::Full(_) => panic!("Got full cache, expected hybrid cache."),
         }
@@ -52,8 +51,8 @@ impl EitherCache {
     #[cfg(feature = "kvcache-compression")]
     pub fn apply_compression(&self, config: super::KvCompressionConfig) {
         match self {
-            Self::Normal(normal) => normal.lock().apply_compression(config),
-            Self::Hybrid(hybrid) => hybrid.lock().apply_compression(config),
+            Self::Normal(normal) => normal.lock().unwrap().apply_compression(config),
+            Self::Hybrid(hybrid) => hybrid.lock().unwrap().apply_compression(config),
             Self::Full(_) => {}
         }
     }

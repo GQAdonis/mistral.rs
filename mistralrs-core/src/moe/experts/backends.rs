@@ -1,8 +1,9 @@
-use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
+use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::Linear;
 use mistralrs_quant::{
-    apply_immediate_isq, should_apply_immediate_isq, DummyLayer, FusedExperts, PackedExperts,
-    QuantMethod, QuantMethodConfig, QuantizedConfig, ShardedVarBuilder, UnquantLinear,
+    apply_immediate_isq_with_key, should_apply_immediate_isq, DummyLayer, PreQuantizedExperts,
+    QuantMethod, QuantMethodConfig, QuantizedConfig, Shard, ShardedVarBuilder, UnquantLinear,
+    UqffExpertKeys,
 };
 use std::sync::Arc;
 
@@ -11,13 +12,17 @@ use crate::cuda::moe;
 use crate::layers::Activation;
 
 use super::checkpoint::ExpertCheckpoint;
-use super::config::MoEExpertsConfig;
+use super::config::{ExpertProj, MoEExpertsConfig};
 #[cfg(feature = "cuda")]
 use super::forward::MoECudaFastPath;
 use super::forward::{MoEForward, MoEForwardConfig};
 
+#[cfg(feature = "cuda")]
+const GROUPED_PREFILL_MIN_TOKENS: usize = 32;
+
 /// Canonical stacked expert weights, ENK [E, N, K] = [E, out, in]. The raw backends (Fused,
 /// Cutile) hold exactly this; nothing else stores a layout.
+#[derive(Clone)]
 pub(super) struct StackedExpertWeights {
     pub(super) gate_up: Tensor,
     pub(super) down: Tensor,
@@ -34,16 +39,30 @@ pub(super) struct CutileExpertsWeights {
     pub(super) w: StackedExpertWeights,
 }
 
-/// Gather-based experts (Metal / ISQ / pre-quantized).
+#[cfg(feature = "cuda")]
+pub(super) struct CutlassExpertsWeights {
+    pub(super) w: StackedExpertWeights,
+}
+
+/// Below this batch size the grouped-GEMM setup cost exceeds the fused decode kernels.
+#[cfg(feature = "cuda")]
+pub(super) const CUTLASS_MOE_MIN_TOKENS: usize = 64;
+
+#[cfg(feature = "cuda")]
+fn gated_act(act: Activation) -> mistralrs_quant::moe::cuda::GatedAct {
+    match act {
+        Activation::Silu => mistralrs_quant::moe::cuda::GatedAct::Silu,
+        _ => mistralrs_quant::moe::cuda::GatedAct::GeluTanh,
+    }
+}
+
+/// Gather-based experts (Metal / CPU / ISQ / pre-quantized).
 pub(super) struct FastExpertsWeights {
     pub(super) fused_gate_proj: Arc<dyn QuantMethod>,
     pub(super) fused_up_proj: Arc<dyn QuantMethod>,
     pub(super) fused_down_proj: Arc<dyn QuantMethod>,
-}
-
-/// Loop-based experts (quantized fallback).
-pub(super) struct SlowExpertsWeights {
-    pub(super) experts: PackedExperts,
+    /// Sharded across ranks (partial sums needing an all-reduce) vs replicated.
+    pub(super) sharded: bool,
 }
 
 impl StackedExpertWeights {
@@ -55,6 +74,40 @@ impl StackedExpertWeights {
             down,
             w_size_n,
         })
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl CutlassExpertsWeights {
+    pub(super) fn from_checkpoint(ckpt: &ExpertCheckpoint) -> Result<CutlassExpertsWeights> {
+        Ok(CutlassExpertsWeights {
+            w: StackedExpertWeights::from_checkpoint(ckpt)?,
+        })
+    }
+
+    pub(super) fn forward_impl(
+        &self,
+        forward: &MoEForward,
+        config: MoEForwardConfig,
+    ) -> Result<Tensor> {
+        // Grouped GEMM launch overhead dominates tiny batches; decode goes through the fused
+        // kernels instead (same weights, decode-optimized path).
+        if forward.shape.num_tokens < CUTLASS_MOE_MIN_TOKENS {
+            let fused = FusedExpertsWeights { w: self.w.clone() };
+            return fused.forward_impl(forward, config);
+        }
+        let dev = forward.xs_flat.device().as_cuda_device()?;
+        let act = gated_act(config.act);
+        mistralrs_quant::moe::cutlass_fused_moe(
+            forward.xs_flat,
+            &self.w.gate_up,
+            &self.w.down,
+            forward.topk_ids,
+            forward.topk_weights,
+            config.num_experts,
+            act,
+            dev,
+        )
     }
 }
 
@@ -72,271 +125,178 @@ impl CutileExpertsWeights {
     }
 }
 
-impl FastExpertsWeights {
-    pub(super) fn load_combined_stacked(
-        cfg: &MoEExpertsConfig,
-        experts_vb: ShardedVarBuilder,
-    ) -> Result<FastExpertsWeights> {
-        let num_experts = cfg.num_experts;
-
-        let isq_gate_up = should_apply_immediate_isq(&experts_vb.pp("gate_up_proj"));
-        let isq_down = should_apply_immediate_isq(&experts_vb.pp("down_proj"));
-
-        // When immediate ISQ is active, load directly on CPU to avoid creating
-        // large GPU buffers that will be immediately copied to CPU for quantization.
-        // On unified memory systems (Metal), this prevents doubling memory usage.
-        let load_vb = if (isq_gate_up || isq_down) && !experts_vb.device().is_cpu() {
-            experts_vb.clone().set_device(Device::Cpu)
-        } else {
-            experts_vb.clone()
-        };
-
-        let gate_up_proj = load_vb
-            .get(
-                (num_experts, cfg.hidden_size, cfg.moe_intermediate_size * 2),
-                "gate_up_proj",
-            )
-            .or_else(|_| {
-                load_vb
-                    .get(
-                        (num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size),
-                        "gate_up_proj",
-                    )
-                    .and_then(|t| t.transpose(1, 2)?.contiguous())
-            })?;
-        let down_proj_packed = load_vb
-            .get(
-                (num_experts, cfg.moe_intermediate_size, cfg.hidden_size),
-                "down_proj",
-            )
-            .or_else(|_| {
-                load_vb
-                    .get(
-                        (num_experts, cfg.hidden_size, cfg.moe_intermediate_size),
-                        "down_proj",
-                    )
-                    .and_then(|t| t.transpose(1, 2)?.contiguous())
-            })?;
-
-        let gate_proj = gate_up_proj
-            .narrow(2, 0, cfg.moe_intermediate_size)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let up_proj = gate_up_proj
-            .narrow(2, cfg.moe_intermediate_size, cfg.moe_intermediate_size)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        // Drop gate_up_proj early to free memory before creating more tensors
-        drop(gate_up_proj);
-        let down_proj = down_proj_packed.transpose(1, 2)?.contiguous()?;
-        drop(down_proj_packed);
-
-        let mut fused_gate_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(gate_proj, None)),
-        )?);
-        let mut fused_up_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(up_proj, None)),
-        )?);
-        let mut fused_down_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(down_proj, None)),
-        )?);
-
-        // Pass the original-device VB (not CPU) so apply_immediate_isq targets
-        // the correct device for the quantized weights.
-        let vb_gate_up = experts_vb.pp("gate_up_proj");
-        let vb_down = experts_vb.pp("down_proj");
-        fused_gate_proj = apply_immediate_isq(fused_gate_proj, vb_gate_up.clone())?;
-        fused_up_proj = apply_immediate_isq(fused_up_proj, vb_gate_up)?;
-        fused_down_proj = apply_immediate_isq(fused_down_proj, vb_down)?;
-
-        Ok(FastExpertsWeights {
-            fused_gate_proj,
-            fused_up_proj,
-            fused_down_proj,
-        })
+/// Whether the checkpoint actually ships quantized expert tensors. FP8 configs sometimes ship
+/// unquantized weights; the scale tensors are the tell.
+pub(super) fn experts_are_prequantized(
+    config: &Option<QuantizedConfig>,
+    experts_vb: &ShardedVarBuilder,
+) -> bool {
+    match config {
+        None => false,
+        Some(QuantizedConfig::Fp8 { .. }) => {
+            experts_vb.contains_tensor("gate_up_proj.weight_scale_inv")
+                || crate::moe::ExpertProjNames::KNOWN.iter().any(|names| {
+                    experts_vb
+                        .pp("0")
+                        .contains_tensor(&format!("{}.weight_scale_inv", names.gate))
+                })
+        }
+        Some(_) => true,
     }
+}
 
-    pub(super) fn load_direct_standard(
+impl FastExpertsWeights {
+    /// Load the three stacked expert layers from a UQFF artifact under their canonical names.
+    /// Shards across ranks when the quantization geometry allows; replicates otherwise.
+    pub(super) fn from_uqff(
         cfg: &MoEExpertsConfig,
-        experts_vb: ShardedVarBuilder,
-    ) -> Result<FastExpertsWeights> {
-        let num_experts = cfg.num_experts;
-
-        // UQFF loading: experts have no real tensors yet, create dummy layers
-        // that will be replaced during deserialization.
-        if !experts_vb.pp("0").contains_tensor("gate_proj.weight") {
-            let fused_gate_proj: Arc<dyn QuantMethod> =
-                Arc::new(DummyLayer::new(QuantMethodConfig::Dummy)?);
-            let fused_up_proj: Arc<dyn QuantMethod> =
-                Arc::new(DummyLayer::new(QuantMethodConfig::Dummy)?);
-            let fused_down_proj: Arc<dyn QuantMethod> =
-                Arc::new(DummyLayer::new(QuantMethodConfig::Dummy)?);
-            return Ok(FastExpertsWeights {
-                fused_gate_proj,
-                fused_up_proj,
-                fused_down_proj,
-            });
+        experts_vb: &ShardedVarBuilder,
+        comm: &Arc<mistralrs_quant::Comm>,
+    ) -> Result<Option<FastExpertsWeights>> {
+        let Some(reader) = experts_vb.uqff_reader() else {
+            return Ok(None);
+        };
+        let keys = UqffExpertKeys::new(&experts_vb.prefix());
+        if !reader.contains(&format!("{}.weight", keys.gate)) {
+            return Ok(None);
         }
 
-        // Real per-expert weights: load, stack, and optionally ISQ
-        let load_experts_vb =
-            if mistralrs_quant::get_immediate_isq().is_some() && !experts_vb.device().is_cpu() {
-                experts_vb.clone().set_device(Device::Cpu)
-            } else {
-                experts_vb.clone()
+        let rank = comm.rank();
+        let world_size = comm.world_size();
+        let inter = cfg.moe_intermediate_size;
+        // down shards its packed (input) dim, so the per-rank slice must be block-aligned.
+        let sharded = world_size > 1
+            && inter.is_multiple_of(world_size)
+            && reader
+                .shard_alignment(&keys.down)
+                .is_ok_and(|align| (inter / world_size).is_multiple_of(align));
+        if world_size > 1 && !sharded {
+            mistralrs_quant::log::once_log_warn(
+                "UQFF expert quantization geometry does not allow sharding; replicating experts per rank.",
+            );
+        }
+
+        let (gate_shard, down_shard) = if sharded {
+            (
+                Shard::Simple {
+                    dim: 1,
+                    rank,
+                    world_size,
+                },
+                Shard::Simple {
+                    dim: 2,
+                    rank,
+                    world_size,
+                },
+            )
+        } else {
+            (Shard::default(), Shard::default())
+        };
+
+        let device = experts_vb.device();
+        let load = |key: &str, shard: Shard| -> Result<Arc<dyn QuantMethod>> {
+            reader.load_linear(key, device, shard)?.ok_or_else(|| {
+                candle_core::Error::Msg(format!("Missing UQFF expert tensor `{key}`."))
+            })
+        };
+        Ok(Some(FastExpertsWeights {
+            fused_gate_proj: load(&keys.gate, gate_shard)?,
+            fused_up_proj: load(&keys.up, gate_shard)?,
+            fused_down_proj: load(&keys.down, down_shard)?,
+            sharded,
+        }))
+    }
+
+    /// Load unquantized experts in any on-disk layout via [`ExpertCheckpoint`], then ISQ-wrap.
+    pub(super) fn load_unquantized(
+        cfg: &MoEExpertsConfig,
+        experts_vb: ShardedVarBuilder,
+        comm: &Arc<mistralrs_quant::Comm>,
+    ) -> Result<FastExpertsWeights> {
+        let shape_of = |rel: &str| experts_vb.tensor_shape(rel).map(|s| s.to_vec());
+        let Some(layout) =
+            super::checkpoint::ExpertSourceLayout::detect(&shape_of, crate::moe::ExpertProj::Gate)
+        else {
+            let dummy = || -> Result<Arc<dyn QuantMethod>> {
+                Ok(Arc::new(DummyLayer::new(QuantMethodConfig::Dummy)?))
             };
+            return Ok(FastExpertsWeights {
+                fused_gate_proj: dummy()?,
+                fused_up_proj: dummy()?,
+                fused_down_proj: dummy()?,
+                sharded: false,
+            });
+        };
 
-        let mut gate_proj_vec = Vec::with_capacity(num_experts);
-        let mut up_proj_vec = Vec::with_capacity(num_experts);
-        let mut down_proj_vec = Vec::with_capacity(num_experts);
+        // ISQ predicates match source names, so the predicate VBs follow the on-disk layout.
+        let (vb_gate, vb_up, vb_down) = match &layout {
+            super::checkpoint::ExpertSourceLayout::Fused { .. } => {
+                let gate_up = experts_vb.pp("gate_up_proj");
+                (gate_up.clone(), gate_up, experts_vb.pp("down_proj"))
+            }
+            super::checkpoint::ExpertSourceLayout::PerExpert { names, .. } => {
+                let expert0 = experts_vb.pp("0");
+                (
+                    expert0.pp(names.gate),
+                    expert0.pp(names.up),
+                    expert0.pp(names.down),
+                )
+            }
+        };
 
-        for i in 0..num_experts {
-            let expert_vb = load_experts_vb.pp(i.to_string());
-            gate_proj_vec.push(expert_vb.get(
-                (cfg.moe_intermediate_size, cfg.hidden_size),
-                "gate_proj.weight",
-            )?);
-            up_proj_vec.push(expert_vb.get(
-                (cfg.moe_intermediate_size, cfg.hidden_size),
-                "up_proj.weight",
-            )?);
-            down_proj_vec.push(expert_vb.get(
-                (cfg.hidden_size, cfg.moe_intermediate_size),
-                "down_proj.weight",
-            )?);
-        }
-
-        let mut fused_gate_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(Tensor::stack(&gate_proj_vec, 0)?, None)),
-        )?);
-        let mut fused_up_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(Tensor::stack(&up_proj_vec, 0)?, None)),
-        )?);
-        let mut fused_down_proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-            QuantMethodConfig::Unquantized(Linear::new(Tensor::stack(&down_proj_vec, 0)?, None)),
-        )?);
-
-        let expert0_vb = experts_vb.pp("0");
-        fused_gate_proj = apply_immediate_isq(fused_gate_proj, expert0_vb.pp("gate_proj"))?;
-        fused_up_proj = apply_immediate_isq(fused_up_proj, expert0_vb.pp("up_proj"))?;
-        fused_down_proj = apply_immediate_isq(fused_down_proj, expert0_vb.pp("down_proj"))?;
-
-        Ok(FastExpertsWeights {
-            fused_gate_proj,
-            fused_up_proj,
-            fused_down_proj,
-        })
-    }
-}
-
-impl SlowExpertsWeights {
-    pub(super) fn load_combined_stacked(
-        cfg: &MoEExpertsConfig,
-        experts_vb: ShardedVarBuilder,
-    ) -> Result<SlowExpertsWeights> {
-        let num_experts = cfg.num_experts;
-
-        let isq_gate_up = should_apply_immediate_isq(&experts_vb.pp("gate_up_proj"));
-        let isq_down = should_apply_immediate_isq(&experts_vb.pp("down_proj"));
-
-        // When immediate ISQ is active, load directly on CPU to avoid creating
-        // large GPU buffers that will be immediately copied to CPU for quantization.
-        let load_vb = if (isq_gate_up || isq_down) && !experts_vb.device().is_cpu() {
+        // When immediate ISQ is active, read on CPU to avoid creating large GPU buffers that
+        // would be immediately copied back for quantization (critical on unified memory).
+        let isq = should_apply_immediate_isq(&vb_gate) || should_apply_immediate_isq(&vb_down);
+        let read_vb = if isq && !experts_vb.device().is_cpu() {
             experts_vb.clone().set_device(Device::Cpu)
         } else {
             experts_vb.clone()
         };
 
-        let gate_up_proj = load_vb
-            .get(
-                (num_experts, cfg.hidden_size, cfg.moe_intermediate_size * 2),
-                "gate_up_proj",
+        let wrap = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
+            Ok(Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(Linear::new(w, None)),
+            )?))
+        };
+        let keys = UqffExpertKeys::new(&experts_vb.prefix());
+        let shard = (comm.world_size() == 1).then(mistralrs_quant::Shard::default);
+        let checkpoint = ExpertCheckpoint::new(cfg, read_vb, comm)?;
+        let load = |proj: ExpertProj,
+                    vb: ShardedVarBuilder,
+                    key: String|
+         -> Result<Arc<dyn QuantMethod>> {
+            apply_immediate_isq_with_key(
+                wrap(checkpoint.stacked_proj(proj)?)?,
+                vb,
+                Some(key),
+                shard,
             )
-            .or_else(|_| {
-                load_vb
-                    .get(
-                        (num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size),
-                        "gate_up_proj",
-                    )
-                    .and_then(|t| t.transpose(1, 2)?.contiguous())
-            })?;
-        let down_proj_packed = load_vb
-            .get(
-                (num_experts, cfg.moe_intermediate_size, cfg.hidden_size),
-                "down_proj",
-            )
-            .or_else(|_| {
-                load_vb
-                    .get(
-                        (num_experts, cfg.hidden_size, cfg.moe_intermediate_size),
-                        "down_proj",
-                    )
-                    .and_then(|t| t.transpose(1, 2)?.contiguous())
-            })?;
+        };
 
-        // Pass the original-device VB (not CPU) so apply_immediate_isq targets
-        // the correct device for the quantized weights.
-        let vb_gate_up = experts_vb.pp("gate_up_proj");
-        let vb_down = experts_vb.pp("down_proj");
-
-        let mut gate_proj = Vec::with_capacity(num_experts);
-        let mut up_proj = Vec::with_capacity(num_experts);
-        let mut down_proj = Vec::with_capacity(num_experts);
-
-        for i in 0..num_experts {
-            let gate_up_expert = gate_up_proj.i(i)?;
-            let gate = gate_up_expert
-                .narrow(1, 0, cfg.moe_intermediate_size)?
-                .transpose(0, 1)?
-                .contiguous()?;
-            let up = gate_up_expert
-                .narrow(1, cfg.moe_intermediate_size, cfg.moe_intermediate_size)?
-                .transpose(0, 1)?
-                .contiguous()?;
-            let down = down_proj_packed.i(i)?.transpose(0, 1)?.contiguous()?;
-
-            let mut gate_layer: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-                QuantMethodConfig::Unquantized(candle_nn::Linear::new(gate, None)),
-            )?);
-            let mut up_layer: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-                QuantMethodConfig::Unquantized(candle_nn::Linear::new(up, None)),
-            )?);
-            let mut down_layer: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
-                QuantMethodConfig::Unquantized(candle_nn::Linear::new(down, None)),
-            )?);
-
-            gate_layer = apply_immediate_isq(gate_layer, vb_gate_up.clone())?;
-            up_layer = apply_immediate_isq(up_layer, vb_gate_up.clone())?;
-            down_layer = apply_immediate_isq(down_layer, vb_down.clone())?;
-
-            gate_proj.push(gate_layer);
-            up_proj.push(up_layer);
-            down_proj.push(down_layer);
-        }
-
-        Ok(SlowExpertsWeights {
-            experts: PackedExperts {
-                gate_proj,
-                up_proj,
-                down_proj,
-            },
+        let fused_gate_proj = load(ExpertProj::Gate, vb_gate, keys.gate)?;
+        let fused_up_proj = load(ExpertProj::Up, vb_up, keys.up)?;
+        let fused_down_proj = load(ExpertProj::Down, vb_down, keys.down)?;
+        Ok(FastExpertsWeights {
+            fused_gate_proj,
+            fused_up_proj,
+            fused_down_proj,
+            sharded: comm.world_size() > 1,
         })
     }
 }
 
 impl FastExpertsWeights {
-    /// Standard tree (`experts.*`). `FusedExperts::new` auto-detects per-expert vs combined and
-    /// handles pre-quantized weights.
-    pub(super) fn load_fused(
+    /// Pre-quantized standard tree (`experts.*` / `switch_mlp.*`).
+    pub(super) fn load_prequantized(
         cfg: &MoEExpertsConfig,
         vb: ShardedVarBuilder,
         quantization_config: &Option<QuantizedConfig>,
     ) -> Result<FastExpertsWeights> {
-        let FusedExperts {
+        let PreQuantizedExperts {
             fused_gate_proj,
             fused_up_proj,
             fused_down_proj,
-        } = FusedExperts::new(
+        } = PreQuantizedExperts::new(
             cfg.hidden_size,
             cfg.moe_intermediate_size,
             cfg.num_experts,
@@ -347,28 +307,8 @@ impl FastExpertsWeights {
             fused_gate_proj,
             fused_up_proj,
             fused_down_proj,
+            sharded: false,
         })
-    }
-}
-
-impl SlowExpertsWeights {
-    pub(super) fn load(
-        cfg: &MoEExpertsConfig,
-        experts_vb: ShardedVarBuilder,
-        comm: &Arc<mistralrs_quant::Comm>,
-        quantization_config: &Option<QuantizedConfig>,
-    ) -> Result<SlowExpertsWeights> {
-        let experts = PackedExperts::new(
-            cfg.num_experts,
-            cfg.hidden_size,
-            cfg.moe_intermediate_size,
-            quantization_config,
-            false,
-            comm,
-            experts_vb,
-        )?;
-
-        Ok(SlowExpertsWeights { experts })
     }
 }
 
@@ -475,7 +415,7 @@ impl CutileExpertsWeights {
             dev,
         )?;
 
-        let ic2 = mistralrs_quant::moe::cuda::gelu_tanh_and_mul(&ic1, inter, dev)?;
+        let ic2 = mistralrs_quant::moe::cuda::act_and_mul(&ic1, inter, gated_act(config.act), dev)?;
 
         let tw_flat = forward
             .topk_weights
@@ -518,9 +458,12 @@ impl FastExpertsWeights {
         forward: &MoEForward,
         config: MoEForwardConfig,
     ) -> Result<Tensor> {
+        // while collecting, force the gather path; fused kernels never materialize the routed inputs
         #[cfg(feature = "cuda")]
-        if let Some(result) = self.forward_cuda(forward, config)? {
-            return Ok(result);
+        if self.fused_gate_proj.stats_snapshot().is_none() {
+            if let Some(result) = self.forward_cuda(forward, config)? {
+                return Ok(result);
+            }
         }
 
         self.forward_gather(forward, config)
@@ -532,10 +475,12 @@ impl FastExpertsWeights {
             return None;
         }
 
-        if forward.shape.phase.is_prefill() {
-            (forward.shape.num_tokens >= 32).then_some(MoECudaFastPath::GroupedPrefill)
-        } else {
+        if !forward.shape.phase.is_prefill()
+            || forward.shape.num_tokens < GROUPED_PREFILL_MIN_TOKENS
+        {
             Some(MoECudaFastPath::Decode)
+        } else {
+            Some(MoECudaFastPath::GroupedPrefill)
         }
     }
 
@@ -561,6 +506,12 @@ impl FastExpertsWeights {
         forward: &MoEForward,
         config: MoEForwardConfig,
     ) -> Result<Tensor> {
+        // Routed stats are fed here: only the block knows the token-to-expert pairing.
+        let ids = forward.topk_ids;
+        self.fused_gate_proj
+            .process_routed_stats(forward.xs_flat, ids)?;
+        self.fused_up_proj
+            .process_routed_stats(forward.xs_flat, ids)?;
         let ys = if forward.xs.device().is_cuda() {
             let xs =
                 forward
@@ -568,8 +519,10 @@ impl FastExpertsWeights {
                     .reshape((forward.shape.num_tokens, 1, forward.shape.hidden_dim))?;
             let gate = self.fused_gate_proj.gather_forward(&xs, forward.topk_ids)?;
             let up = self.fused_up_proj.gather_forward(&xs, forward.topk_ids)?;
+            let down_in = (up * gate.apply(&config.act)?)?;
+            self.fused_down_proj.process_routed_stats(&down_in, ids)?;
             self.fused_down_proj
-                .gather_forward(&(up * gate.apply(&config.act)?)?, forward.topk_ids)?
+                .gather_forward(&down_in, forward.topk_ids)?
         } else {
             let xs = forward.xs.reshape((
                 forward.shape.batch_size,
@@ -585,9 +538,13 @@ impl FastExpertsWeights {
             ))?;
             let gate = self.fused_gate_proj.gather_forward(&xs, &indices)?;
             let up = self.fused_up_proj.gather_forward(&xs, &indices)?;
-            let xs = self
-                .fused_down_proj
-                .gather_forward(&(up * gate.apply(&config.act)?)?, &indices)?;
+            let down_in = (up * gate.apply(&config.act)?)?;
+            let inter = down_in.dim(D::Minus1)?;
+            self.fused_down_proj.process_routed_stats(
+                &down_in.reshape((forward.shape.num_tokens, config.num_experts_per_tok, inter))?,
+                ids,
+            )?;
+            let xs = self.fused_down_proj.gather_forward(&down_in, &indices)?;
             xs.squeeze(D::Minus2)?.reshape((
                 forward.shape.num_tokens,
                 config.num_experts_per_tok,
@@ -657,15 +614,15 @@ impl FastExpertsWeights {
         let act_type = match config.act {
             Activation::GeluPytorchTanh => mistralrs_quant::ACT_GELU_PYTORCH_TANH,
             Activation::Silu | Activation::Swish => mistralrs_quant::ACT_SILU,
-            _ => return Ok(None), // Fall back for unsupported activations
+            _ => return Ok(None),
         };
 
         // SAFETY: tw_ptr is a valid device pointer obtained from the topk_weights tensor above.
         let result = unsafe {
             mistralrs_quant::indexed_moe_fused_decode(
-                gate_qt,
-                up_qt,
-                down_qt,
+                &gate_qt,
+                &up_qt,
+                &down_qt,
                 forward.xs_flat,
                 ti_u32_slice,
                 tw_ptr,
@@ -732,8 +689,8 @@ impl FastExpertsWeights {
 
         let (gate, up, down_input_dim1) = if use_mmq_gate_up {
             let (gate, up) = mistralrs_quant::grouped_moe_mmq_pair(
-                gate_qt,
-                up_qt,
+                &gate_qt,
+                &up_qt,
                 forward.xs_flat,
                 &sorted_source_ids,
                 &sorted_token_ids,
@@ -752,7 +709,7 @@ impl FastExpertsWeights {
 
             // Gate projection using pre-quantized input
             let gate = mistralrs_quant::grouped_moe_gemm_prequantized(
-                gate_qt,
+                &gate_qt,
                 &input_q8,
                 k,
                 k_padded,
@@ -768,7 +725,7 @@ impl FastExpertsWeights {
 
             // Up projection reusing same pre-quantized input
             let up = mistralrs_quant::grouped_moe_gemm_prequantized(
-                up_qt,
+                &up_qt,
                 &input_q8,
                 k,
                 k_padded,
@@ -819,7 +776,7 @@ impl FastExpertsWeights {
             glu_activation,
         ) {
             let down_assignments = mistralrs_quant::grouped_moe_mmq_from_glu_pair(
-                down_qt,
+                &down_qt,
                 &gate,
                 &up,
                 &sorted_token_ids,
@@ -862,7 +819,7 @@ impl FastExpertsWeights {
 
             // Down projection with topk_weights + atomicAdd
             mistralrs_quant::grouped_moe_gemm_prequantized(
-                down_qt,
+                &down_qt,
                 &down_input_q8,
                 down_k,
                 down_k_padded,
@@ -882,68 +839,5 @@ impl FastExpertsWeights {
         } else {
             Ok(Some(down.to_dtype(forward.original_dtype)?))
         }
-    }
-}
-
-impl SlowExpertsWeights {
-    pub(super) fn forward_impl(
-        &self,
-        forward: &MoEForward,
-        config: MoEForwardConfig,
-    ) -> Result<Tensor> {
-        let routing_weights = forward
-            .topk_weights
-            .to_dtype(DType::F32)?
-            .to_vec2::<f32>()?;
-        let experts_per_tok = forward.topk_ids.to_vec2::<u32>()?;
-        let num_experts = self.experts.gate_proj.len();
-
-        let mut top_x = vec![vec![]; num_experts];
-        let mut selected_experts = vec![vec![]; num_experts];
-
-        for (row_idx, (rw, expert_idxs)) in routing_weights
-            .iter()
-            .zip(experts_per_tok.iter())
-            .enumerate()
-        {
-            for (&rw, &expert_idx) in rw.iter().zip(expert_idxs.iter()) {
-                let expert_idx = expert_idx as usize;
-                #[allow(clippy::cast_possible_truncation)]
-                top_x[expert_idx].push(row_idx as u32);
-                selected_experts[expert_idx].push(rw)
-            }
-        }
-
-        let mut ys = forward.xs_flat.zeros_like()?;
-        for expert_idx in 0..num_experts {
-            let top_x_expert = &top_x[expert_idx];
-            if top_x_expert.is_empty() {
-                continue;
-            }
-            let top_x_tensor = Tensor::new(top_x_expert.as_slice(), forward.xs.device())?;
-            let selected_experts_tensor =
-                Tensor::new(selected_experts[expert_idx].as_slice(), forward.xs.device())?
-                    .reshape(((), 1))?
-                    .to_dtype(forward.xs.dtype())?;
-            let current_state = forward
-                .xs_flat
-                .index_select(&top_x_tensor, 0)?
-                .reshape(((), forward.shape.hidden_dim))?;
-
-            // Forward through expert MLP
-            let expert_input = current_state.clone();
-            let gate_out = self.experts.gate_proj[expert_idx]
-                .forward(&expert_input)?
-                .apply(&config.act)?;
-            let up_out = self.experts.up_proj[expert_idx].forward(&expert_input)?;
-            let current_hidden_states =
-                self.experts.down_proj[expert_idx].forward(&(gate_out * up_out)?)?;
-
-            let current_hidden_states =
-                current_hidden_states.broadcast_mul(&selected_experts_tensor)?;
-            ys = ys.index_add(&top_x_tensor, &current_hidden_states, 0)?;
-        }
-
-        ys.reshape(forward.shape.flat())
     }
 }
